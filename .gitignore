@@ -1,0 +1,5 @@
+/target/
+/dist/
+/.models/
+.DS_Store
+/.nurseshark

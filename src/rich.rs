@@ -1,0 +1,273 @@
+//! Styled text for the meeting pane: the server's notes and the transcript.
+
+use objc2::AnyThread;
+use objc2::rc::Retained;
+use objc2::runtime::AnyObject;
+use objc2_app_kit::{
+    NSColor, NSFont, NSFontAttributeName, NSFontWeightMedium, NSFontWeightSemibold,
+    NSForegroundColorAttributeName, NSMutableParagraphStyle, NSParagraphStyleAttributeName,
+    NSTextAlignment, NSTextTab,
+};
+use objc2_foundation::{
+    NSArray, NSAttributedString, NSDictionary, NSMutableAttributedString, NSString,
+};
+
+use crate::server::{Remote, Segment};
+
+#[derive(Clone, Copy)]
+enum Look {
+    Heading,
+    Body,
+    Muted,
+    Mark,
+    Speaker,
+}
+
+#[derive(Clone, Copy)]
+enum Layout {
+    Plain,
+    Heading,
+    Item,
+    Speaker,
+}
+
+const ITEM_INDENT: f64 = 22.0;
+
+pub struct Rich(Retained<NSMutableAttributedString>);
+
+impl Rich {
+    fn new() -> Self {
+        Self(NSMutableAttributedString::new())
+    }
+
+    pub fn text(&self) -> &NSAttributedString {
+        &self.0
+    }
+
+    pub fn plain(&self) -> String {
+        self.0.string().to_string()
+    }
+
+    fn run(&mut self, text: &str, look: Look, layout: Layout) -> &mut Self {
+        let piece = unsafe {
+            NSAttributedString::initWithString_attributes(
+                NSAttributedString::alloc(),
+                &NSString::from_str(text),
+                Some(&attributes(look, layout)),
+            )
+        };
+        self.0.appendAttributedString(&piece);
+        self
+    }
+
+    fn line(&mut self, text: &str, look: Look, layout: Layout) -> &mut Self {
+        self.run(text, look, layout).run("\n", look, layout)
+    }
+
+    fn heading(&mut self, text: &str) -> &mut Self {
+        self.line(text, Look::Heading, Layout::Heading)
+    }
+
+    fn bullet(&mut self, text: &str) -> &mut Self {
+        self.run("•\t", Look::Mark, Layout::Item)
+            .line(text, Look::Body, Layout::Item)
+    }
+}
+
+/// A short explanation, one paragraph per entry, with the first one emphasized.
+pub fn message(paragraphs: &[&str]) -> Rich {
+    let mut rich = Rich::new();
+    for (index, paragraph) in paragraphs.iter().enumerate() {
+        let look = if index == 0 { Look::Body } else { Look::Muted };
+        rich.line(paragraph, look, Layout::Plain);
+    }
+    rich
+}
+
+pub fn notes(remote: &Remote) -> Rich {
+    let mut rich = Rich::new();
+    if let Some(summary) = remote
+        .summary
+        .as_deref()
+        .filter(|text| !text.trim().is_empty())
+    {
+        rich.heading("Summary");
+        for paragraph in summary.split("\n\n") {
+            rich.line(paragraph.trim(), Look::Body, Layout::Plain);
+        }
+    }
+    if !remote.action_items.is_empty() {
+        rich.heading("Action items");
+        for item in &remote.action_items {
+            rich.run("☐\t", Look::Mark, Layout::Item).run(
+                &item.description,
+                Look::Body,
+                Layout::Item,
+            );
+            let details: Vec<String> = [
+                item.owner.clone(),
+                item.due_on.as_ref().map(|due| format!("due {due}")),
+            ]
+            .into_iter()
+            .flatten()
+            .collect();
+            if !details.is_empty() {
+                rich.run(
+                    &format!("  —  {}", details.join(", ")),
+                    Look::Muted,
+                    Layout::Item,
+                );
+            }
+            rich.run("\n", Look::Body, Layout::Item);
+        }
+    }
+    for (heading, items) in [
+        ("Decisions", &remote.decisions),
+        ("Follow-ups", &remote.follow_ups),
+    ] {
+        if !items.is_empty() {
+            rich.heading(heading);
+            for item in items {
+                rich.bullet(item);
+            }
+        }
+    }
+    if rich.0.length() == 0 {
+        return message(&["The server found nothing to note in this meeting."]);
+    }
+    rich
+}
+
+pub fn server_transcript(segments: &[Segment]) -> Rich {
+    let mut rich = Rich::new();
+    for segment in segments {
+        rich.line(
+            &format!(
+                "{}  ·  {}",
+                segment.speaker,
+                clock(segment.starts_at_ms / 1000)
+            ),
+            Look::Speaker,
+            Layout::Speaker,
+        )
+        .line(&segment.text, Look::Body, Layout::Plain);
+    }
+    rich
+}
+
+/// Styles the transcript this Mac wrote: blocks of `[hh:mm:ss] Speaker` followed by what they said.
+pub fn local_transcript(text: &str) -> Rich {
+    let mut rich = Rich::new();
+    for block in text
+        .split("\n\n")
+        .map(str::trim)
+        .filter(|block| !block.is_empty())
+    {
+        let (first, rest) = block.split_once('\n').unwrap_or((block, ""));
+        let speaker = first
+            .strip_prefix('[')
+            .and_then(|line| line.split_once("] "))
+            .and_then(|(time, speaker)| Some(format!("{speaker}  ·  {}", clock(seconds(time)?))));
+        match speaker {
+            Some(speaker) => {
+                rich.line(&speaker, Look::Speaker, Layout::Speaker).line(
+                    rest.trim(),
+                    Look::Body,
+                    Layout::Plain,
+                );
+            }
+            None => {
+                rich.line(block, Look::Body, Layout::Plain);
+            }
+        }
+    }
+    rich
+}
+
+/// Formats seconds like 2:05 or 1:02:05.
+pub fn clock(seconds: u64) -> String {
+    let (hours, minutes, seconds) = (seconds / 3600, seconds / 60 % 60, seconds % 60);
+    if hours > 0 {
+        format!("{hours}:{minutes:02}:{seconds:02}")
+    } else {
+        format!("{minutes}:{seconds:02}")
+    }
+}
+
+fn seconds(time: &str) -> Option<u64> {
+    time.split(':').try_fold(0u64, |total, part| {
+        Some(total * 60 + part.parse::<u64>().ok()?)
+    })
+}
+
+fn attributes(look: Look, layout: Layout) -> Retained<NSDictionary<NSString, AnyObject>> {
+    let (font, color) = match look {
+        Look::Heading => (
+            NSFont::systemFontOfSize_weight(15.0, unsafe { NSFontWeightSemibold }),
+            NSColor::labelColor(),
+        ),
+        Look::Body => (NSFont::systemFontOfSize(14.0), NSColor::labelColor()),
+        Look::Muted => (
+            NSFont::systemFontOfSize(13.0),
+            NSColor::secondaryLabelColor(),
+        ),
+        Look::Mark => (
+            NSFont::systemFontOfSize(14.0),
+            NSColor::tertiaryLabelColor(),
+        ),
+        Look::Speaker => (
+            NSFont::systemFontOfSize_weight(12.0, unsafe { NSFontWeightMedium }),
+            NSColor::secondaryLabelColor(),
+        ),
+    };
+    let paragraph = NSMutableParagraphStyle::new();
+    paragraph.setLineSpacing(2.0);
+    match layout {
+        Layout::Plain => paragraph.setParagraphSpacing(10.0),
+        Layout::Heading => {
+            paragraph.setParagraphSpacingBefore(14.0);
+            paragraph.setParagraphSpacing(6.0);
+        }
+        Layout::Item => {
+            let tab = unsafe {
+                NSTextTab::initWithTextAlignment_location_options(
+                    NSTextTab::alloc(),
+                    NSTextAlignment::Left,
+                    ITEM_INDENT,
+                    &NSDictionary::new(),
+                )
+            };
+            paragraph.setTabStops(Some(&NSArray::from_retained_slice(&[tab])));
+            paragraph.setHeadIndent(ITEM_INDENT);
+            paragraph.setParagraphSpacing(6.0);
+        }
+        Layout::Speaker => {
+            paragraph.setParagraphSpacingBefore(6.0);
+            paragraph.setParagraphSpacing(2.0);
+        }
+    }
+    let font: &AnyObject = &font;
+    let color: &AnyObject = &color;
+    let paragraph: &AnyObject = &paragraph;
+    let keys = unsafe {
+        [
+            NSFontAttributeName,
+            NSForegroundColorAttributeName,
+            NSParagraphStyleAttributeName,
+        ]
+    };
+    NSDictionary::from_slices(&keys, &[font, color, paragraph])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn formats_clock_times() {
+        assert_eq!(clock(5), "0:05");
+        assert_eq!(clock(125), "2:05");
+        assert_eq!(clock(3725), "1:02:05");
+        assert_eq!(seconds("01:02:05"), Some(3725));
+    }
+}

@@ -1,0 +1,58 @@
+#!/bin/bash
+set -euo pipefail
+
+cd "$(dirname "$0")/.."
+for command in cargo cmake; do
+  if ! command -v "$command" > /dev/null; then
+    echo "Install $command before building Goldcrest." >&2
+    exit 1
+  fi
+done
+
+model_name=ggml-base-q5_1.bin
+model_sha=422f1ae452ade6f30a004d7e5c6a43195e4433bc370bf23fac9cc591f01a8898
+model="${GOLDCREST_BUILD_MODEL:-.models/$model_name}"
+
+mkdir -p dist
+stage=$(mktemp -d "$PWD/dist/.build.XXXXXX")
+trap 'rm -rf "$stage"' EXIT
+
+if [[ ! -f "$model" ]]; then
+  mkdir -p "$(dirname "$model")"
+  curl --fail --location --silent --show-error --retry 2 \
+    "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/$model_name" \
+    --output "$stage/$model_name"
+  printf '%s  %s\n' "$model_sha" "$stage/$model_name" | shasum -a 256 --check --status
+  mv "$stage/$model_name" "$model"
+fi
+if ! printf '%s  %s\n' "$model_sha" "$model" | shasum -a 256 --check --status; then
+  echo "Whisper model checksum mismatch for $model." >&2
+  exit 1
+fi
+
+export MACOSX_DEPLOYMENT_TARGET=15.0
+export WHISPER_DONT_GENERATE_BINDINGS=1
+export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$PWD/target}"
+cargo build --locked --release
+
+name="Goldcrest.app"
+contents="$stage/$name/Contents"
+mkdir -p "$contents/MacOS" "$contents/Resources"
+cp macos/Info.plist "$contents/Info.plist"
+cp "$CARGO_TARGET_DIR/release/goldcrest" "$contents/MacOS/goldcrest"
+cp "$model" "$contents/Resources/$model_name"
+cp LICENSE "$contents/Resources/LICENSE"
+cp macos/ThirdPartyNotices.txt "$contents/Resources/ThirdPartyNotices.txt"
+plutil -lint "$contents/Info.plist"
+codesign --force --sign - "$stage/$name"
+codesign --verify --strict "$stage/$name"
+if [[ -e "dist/$name" ]]; then
+  mv "dist/$name" "$stage/previous.app"
+fi
+if ! mv "$stage/$name" "dist/$name"; then
+  if [[ -e "$stage/previous.app" ]]; then
+    mv "$stage/previous.app" "dist/$name"
+  fi
+  exit 1
+fi
+printf '%s\n' "$PWD/dist/$name"
