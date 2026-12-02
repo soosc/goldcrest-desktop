@@ -1,0 +1,31 @@
+# Weekly dependency PRs, Monday mornings Central time. Minor and patch updates come grouped into one PR per ecosystem.
+# Major updates get a PR each (for 0.x crates such as objc2, a new minor counts as major): close one you don't want and
+# Dependabot skips that version. A release has to be 3 days old first (cooldown), so a bad or hijacked one has time to
+# be pulled. Security fixes ignore all of this and open as soon as GitHub has an advisory (Dependabot security
+# updates, in the repo's settings).
+version: 2
+
+updates:
+  - package-ecosystem: cargo
+    directory: /
+    schedule: &weekly
+      interval: weekly
+      day: monday
+      time: "06:00"
+      timezone: America/Chicago
+    cooldown: &cooldown
+      default-days: 3
+    open-pull-requests-limit: 10
+    groups:
+      crates:
+        applies-to: version-updates
+        update-types: [minor, patch]
+
+  - package-ecosystem: github-actions
+    directory: /
+    schedule: *weekly
+    cooldown: *cooldown
+    groups:
+      actions:
+        applies-to: version-updates
+        update-types: [minor, patch]

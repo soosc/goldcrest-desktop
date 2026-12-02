@@ -27,8 +27,8 @@ Coverage needs `cargo install cargo-llvm-cov` (or `brew install cargo-llvm-cov`)
 `rustup component add llvm-tools`. GitHub Actions runs all four for every pull request and every push to `main`, puts
 the coverage totals on the run's summary page and keeps the HTML report as an artifact.
 
-Renovate opens dependency PRs for the crates and the workflow's actions, using the shared `soosc/renovate-config`
-preset (`renovate.json`).
+Dependabot opens weekly PRs for the crates and the workflow's actions (`.github/dependabot.yml`), and security fixes as
+soon as there's an advisory.
 
 ## Record a meeting
 
