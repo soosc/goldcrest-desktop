@@ -36,5 +36,5 @@ open dist/Goldcrest.app
 
 ## License
 
-Goldcrest's desktop app is licensed under the [MIT License](LICENSE). By sending a pull request, you agree that your
+Goldcrest's desktop app is licensed under the [GNU AGPL-3.0](LICENSE). By sending a pull request, you agree that your
 contribution is licensed under it too.
