@@ -1,0 +1,12 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "extends": ["local>soosc/renovate-config"],
+  "packageRules": [
+    {
+      "description": "One weekly PR for every non-major crate update, like the preset's gems rule. Security fixes still get their own PR straight away",
+      "matchManagers": ["cargo"],
+      "matchUpdateTypes": ["minor", "patch"],
+      "groupName": "crates (non-major)"
+    }
+  ]
+}
