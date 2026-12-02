@@ -1,0 +1,6 @@
+# The same build settings script/build-app exports, so cargo test, clippy and llvm-cov build whisper.cpp the way the
+# app does. Keep the deployment target in step with LSMinimumSystemVersion in macos/Info.plist.
+[env]
+MACOSX_DEPLOYMENT_TARGET = "15.0"
+# whisper-rs ships pre-generated bindings, so no libclang is needed.
+WHISPER_DONT_GENERATE_BINDINGS = "1"

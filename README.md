@@ -13,6 +13,23 @@ open 'dist/Goldcrest.app'
 
 The first build downloads the approximately 60 MB model and checks its SHA-256 before packaging it. The script ad-hoc signs the app for local use.
 
+## Tests and checks
+
+```sh
+cargo fmt --check
+cargo clippy --all-targets -- -D warnings
+cargo test
+cargo llvm-cov --open    # the tests with a coverage report in your browser
+```
+
+`.cargo/config.toml` gives every cargo command the deployment target and Whisper settings `script/build-app` uses.
+Coverage needs `cargo install cargo-llvm-cov` (or `brew install cargo-llvm-cov`) and
+`rustup component add llvm-tools`. GitHub Actions runs all four for every pull request and every push to `master`, puts
+the coverage totals on the run's summary page and keeps the HTML report as an artifact.
+
+Dependabot opens weekly PRs for the crates and the workflow's actions (`.github/dependabot.yml`), and security fixes as
+soon as there's an advisory.
+
 ## Record a meeting
 
 1. Join a meeting in the Zoom desktop app and let participants know you plan to transcribe it.
