@@ -8,12 +8,12 @@ version: 2
 updates:
   - package-ecosystem: cargo
     directory: /
-    schedule: &weekly
+    schedule:
       interval: weekly
       day: monday
       time: "06:00"
       timezone: America/Chicago
-    cooldown: &cooldown
+    cooldown:
       default-days: 3
     open-pull-requests-limit: 10
     groups:
@@ -23,8 +23,13 @@ updates:
 
   - package-ecosystem: github-actions
     directory: /
-    schedule: *weekly
-    cooldown: *cooldown
+    schedule:
+      interval: weekly
+      day: monday
+      time: "06:00"
+      timezone: America/Chicago
+    cooldown:
+      default-days: 3
     groups:
       actions:
         applies-to: version-updates
