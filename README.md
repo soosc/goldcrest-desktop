@@ -22,3 +22,9 @@ The first build downloads the approximately 60 MB model and checks its SHA-256 b
 Audio tracks and transcripts are stored under `~/Library/Application Support/Goldcrest/Recordings`. The app labels your microphone **You** and remote speakers collectively as **Zoom audio**. Headphones can reduce speech from the call bleeding back into the microphone.
 
 The capture module selects Zoom by its macOS bundle identifier. The transcription module reads standard WAV files, so adding another capture source does not require changing Whisper integration.
+
+## Contributing and security
+
+[CONTRIBUTING.md](CONTRIBUTING.md) explains how to send a change. To report a vulnerability, follow
+[SECURITY.md](SECURITY.md) instead of opening an issue. The self-hosted server that writes the notes is
+[goldcrest](https://github.com/soosc/goldcrest).
