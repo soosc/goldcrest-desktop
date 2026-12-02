@@ -28,3 +28,9 @@ The capture module selects Zoom by its macOS bundle identifier. The transcriptio
 [CONTRIBUTING.md](CONTRIBUTING.md) explains how to send a change. To report a vulnerability, follow
 [SECURITY.md](SECURITY.md) instead of opening an issue. The self-hosted server that writes the notes is
 [goldcrest](https://github.com/soosc/goldcrest).
+
+## License
+
+Goldcrest's desktop app is licensed under the [GNU Affero General Public License v3.0](LICENSE), like the
+[server](https://github.com/soosc/goldcrest). The bundled whisper.cpp and Whisper model keep their own MIT licenses,
+reproduced in `macos/ThirdPartyNotices.txt`.
