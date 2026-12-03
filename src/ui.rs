@@ -23,10 +23,12 @@ use objc2_foundation::{
     NSObject, NSPoint, NSRange, NSRect, NSSize, NSString, NSTimer, NSURL,
 };
 
+use crate::managed::{self, ManagedServer};
 use crate::rich::{self, Rich};
-use crate::server::{self, Command, Connection, Remote, Update};
+use crate::server::{self, Command, Connection, Remote, Settings, Update};
 use crate::{
-    Meeting, capture, meetings, model_path, new_recording_folder, recordings_folder, transcribe,
+    Meeting, RECORDED_FILE, capture, meetings, model_path, new_recording_folder, recordings_folder,
+    transcribe,
 };
 
 const ROW_HEIGHT: f64 = 46.0;
@@ -39,7 +41,8 @@ enum Event {
     Transcribing,
     Finished {
         folder: Option<PathBuf>,
-        outcome: Result<String, String>,
+        /// The transcript, or `None` when the meeting was left for the server to transcribe.
+        outcome: Result<Option<String>, String>,
         warning: Option<String>,
     },
 }
@@ -74,6 +77,7 @@ enum Selection {
 /// Where a meeting is on its way from this Mac to finished notes.
 enum State<'a> {
     Live(Stage),
+    /// The recording stopped before it was done, or wasn't transcribed with no server to send it to.
     NotTranscribed,
     Local,
     Waiting,
@@ -86,6 +90,7 @@ enum State<'a> {
 
 struct Sheet {
     panel: Retained<NSWindow>,
+    help: Retained<NSTextField>,
     address: Retained<NSTextField>,
     token: Retained<NSSecureTextField>,
     message: Retained<NSTextField>,
@@ -117,6 +122,10 @@ struct WindowState {
     reveal: Retained<NSButton>,
     text: Retained<NSTextView>,
     sheet: Sheet,
+    /// The server address the organization set with a configuration profile, if any.
+    managed: Option<ManagedServer>,
+    /// Waiting for the person to approve this Mac in the browser.
+    signing_in: RefCell<bool>,
     row_dates: Retained<NSDateFormatter>,
     title_dates: Retained<NSDateFormatter>,
     meetings: RefCell<Vec<Meeting>>,
@@ -228,45 +237,50 @@ define_class!(
         fn switch_tab(&self, _sender: Option<&AnyObject>) { self.show_selected(); }
 
         #[unsafe(method(showConnect:))]
-        fn show_connect(&self, _sender: Option<&AnyObject>) {
-            let ivars = self.ivars();
-            let sheet = &ivars.sheet;
-            let connection = ivars.connection.borrow();
-            sheet.address.setStringValue(&NSString::from_str(
-                connection.as_ref().map_or("", |connection| connection.url.as_str()),
-            ));
-            sheet.token.setStringValue(&NSString::from_str(""));
-            sheet.message.setStringValue(&NSString::from_str(""));
-            sheet.connect.setEnabled(true);
-            sheet.disconnect.setHidden(connection.is_none());
-            ivars.window.beginSheet_completionHandler(&sheet.panel, None);
-            sheet.panel.makeFirstResponder(Some(if connection.is_some() {
-                &sheet.token
-            } else {
-                &sheet.address
-            }));
-        }
+        fn show_connect(&self, _sender: Option<&AnyObject>) { self.open_sheet(); }
 
+        /// Signs in through the browser, or with a pasted token if there is one.
         #[unsafe(method(connect:))]
         fn connect(&self, _sender: Option<&AnyObject>) {
-            let sheet = &self.ivars().sheet;
-            match Connection::new(&sheet.address.stringValue().to_string(), &sheet.token.stringValue().to_string()) {
+            let ivars = self.ivars();
+            let sheet = &ivars.sheet;
+            let token = sheet.token.stringValue().to_string();
+            let address = sheet.address.stringValue().to_string();
+            if token.trim().is_empty() {
+                match server::server_url(&address) {
+                    Ok(url) => {
+                        self.sheet_message("Starting the sign-in…", false);
+                        sheet.connect.setEnabled(false);
+                        ivars.signing_in.replace(true);
+                        let _ = ivars.sync.send(Command::SignIn(url));
+                    }
+                    Err(message) => self.sheet_message(&message, true),
+                }
+                return;
+            }
+            match Connection::new(&address, &token) {
                 Ok(connection) => {
                     self.sheet_message("Checking the server…", false);
                     sheet.connect.setEnabled(false);
-                    let _ = self.ivars().sync.send(Command::Connect(connection));
+                    let _ = ivars.sync.send(Command::Connect(connection));
                 }
                 Err(message) => self.sheet_message(&message, true),
             }
         }
 
         #[unsafe(method(cancelConnect:))]
-        fn cancel_connect(&self, _sender: Option<&AnyObject>) { self.close_sheet(); }
+        fn cancel_connect(&self, _sender: Option<&AnyObject>) {
+            if self.ivars().signing_in.replace(false) {
+                let _ = self.ivars().sync.send(Command::CancelSignIn);
+            }
+            self.close_sheet();
+        }
 
         #[unsafe(method(disconnect:))]
         fn disconnect(&self, _sender: Option<&AnyObject>) {
             let ivars = self.ivars();
             let _ = ivars.sync.send(Command::Disconnect);
+            ivars.signing_in.replace(false);
             ivars.connection.replace(None);
             ivars.problem.replace(None);
             self.close_sheet();
@@ -285,8 +299,51 @@ define_class!(
 );
 
 impl Controller {
+    fn open_sheet(&self) {
+        let ivars = self.ivars();
+        let sheet = &ivars.sheet;
+        if sheet.panel.isVisible() {
+            return;
+        }
+        let connection = ivars.connection.borrow();
+        let locked = ivars.managed.as_ref().filter(|managed| managed.locked);
+        let address = match (locked, connection.as_ref(), ivars.managed.as_ref()) {
+            (Some(managed), _, _) | (None, None, Some(managed)) => managed.url.as_str(),
+            (None, Some(connection), _) => connection.url.as_str(),
+            (None, None, None) => "",
+        };
+        sheet.address.setStringValue(&NSString::from_str(address));
+        sheet.address.setEnabled(locked.is_none());
+        sheet.help.setStringValue(&NSString::from_str(if locked.is_some() {
+            "Your organization set this Mac up to use the server below, which writes the notes. Press \
+             Sign In and approve this Mac in your browser."
+        } else {
+            "Your Goldcrest server writes the notes. Enter its address, press Sign In and approve this \
+             Mac in your browser. Or paste an API token from the server instead."
+        }));
+        sheet.token.setStringValue(&NSString::from_str(""));
+        sheet.message.setStringValue(&NSString::from_str(""));
+        sheet.connect.setEnabled(true);
+        sheet.disconnect.setHidden(connection.is_none());
+        ivars
+            .window
+            .beginSheet_completionHandler(&sheet.panel, None);
+        sheet
+            .panel
+            .makeFirstResponder(Some(if locked.is_some() || !address.is_empty() {
+                &*sheet.connect
+            } else {
+                &*sheet.address
+            }));
+    }
+
     fn start(&self) {
-        if !model_path().is_file() {
+        // Decided now, from the server's settings at its last sync, so a meeting that ends offline still knows.
+        let transcribe_here = server::transcribes_here(
+            self.ivars().connection.borrow().as_ref(),
+            Settings::load().as_ref(),
+        );
+        if transcribe_here && !model_path().is_file() {
             self.say("The Whisper model is missing. Rebuild the app with script/build-app.");
             return;
         }
@@ -310,8 +367,17 @@ impl Controller {
                                 let _ = send_event.send(Event::Started(started));
                             })?;
                         warning = captured.warning;
-                        let _ = send_event.send(Event::Transcribing);
-                        transcribe::meeting(&model, &path, "Others")
+                        let transcript = if transcribe_here {
+                            let _ = send_event.send(Event::Transcribing);
+                            transcribe::meeting(&model, &path, "Others").map(Some)
+                        } else {
+                            Ok(None)
+                        };
+                        // Marks the meeting ready to upload, even if transcribing failed: the server may
+                        // transcribe it, or the upload tries again.
+                        std::fs::write(path.join(RECORDED_FILE), "")
+                            .map_err(|error| format!("Couldn’t save the recording: {error}"))?;
+                        transcript
                     })();
                     let _ = send_event.send(Event::Finished {
                         folder,
@@ -363,13 +429,16 @@ impl Controller {
                 let connected = self.ivars().connection.borrow().is_some();
                 let status = match &outcome {
                     Ok(_) if warning.is_some() => warning.unwrap_or_default(),
-                    Ok(transcript) if transcript.is_empty() => {
+                    Ok(None) => "Recorded. Sending it to your server to transcribe.".into(),
+                    Ok(Some(transcript)) if transcript.is_empty() => {
                         "No speech was detected. The audio was saved.".into()
                     }
-                    Ok(_) if connected => {
+                    Ok(Some(_)) if connected => {
                         "Transcribed. Sending it to your server for notes.".into()
                     }
-                    Ok(_) => "Transcribed on this Mac. Connect your server to get notes.".into(),
+                    Ok(Some(_)) => {
+                        "Transcribed on this Mac. Connect your server to get notes.".into()
+                    }
                     Err(error) => error.clone(),
                 };
                 self.finish_session(&status);
@@ -410,7 +479,12 @@ impl Controller {
                     }
                 }
                 Update::Connected(Ok((connection, email))) => {
-                    self.say(&format!("Connected to {} as {email}.", connection.host()));
+                    ivars.signing_in.replace(false);
+                    self.say(&if email.is_empty() {
+                        format!("Connected to {}.", connection.host())
+                    } else {
+                        format!("Connected to {} as {email}.", connection.host())
+                    });
                     ivars.connection.replace(Some(connection));
                     self.close_sheet();
                     self.refresh_footer();
@@ -419,8 +493,23 @@ impl Controller {
                     changed = true;
                 }
                 Update::Connected(Err(message)) => {
+                    ivars.signing_in.replace(false);
                     self.sheet_message(&message, true);
                     ivars.sheet.connect.setEnabled(true);
+                }
+                Update::SignInCode { code, url } => {
+                    if *ivars.signing_in.borrow() {
+                        self.sheet_message(
+                            &format!(
+                                "Approve this Mac in the browser window that opened. Check that it shows \
+                                 the code {code}."
+                            ),
+                            false,
+                        );
+                        if let Some(url) = NSURL::URLWithString(&NSString::from_str(&url)) {
+                            NSWorkspace::sharedWorkspace().openURL(&url);
+                        }
+                    }
                 }
             }
         }
@@ -481,8 +570,8 @@ impl Controller {
             None => (
                 "Record a meeting".to_owned(),
                 "One button records any call: Zoom, Teams, Google Meet, Slack, FaceTime or anything \
-                 else your Mac plays. It’s transcribed on this Mac, then your server writes the notes, \
-                 with a summary, action items and decisions.",
+                 else your Mac plays. Then your server writes the notes, with a summary, action items \
+                 and decisions.",
             ),
             Some(Stage::Starting) => (
                 "Starting…".into(),
@@ -699,9 +788,10 @@ impl Controller {
                 (Some(remote), None) => State::Ready(remote),
                 (None, None) => State::Waiting,
             },
-            None if !meeting.has_transcript() => State::NotTranscribed,
-            None if ivars.connection.borrow().is_none() => State::Local,
-            None => State::Waiting,
+            None if !meeting.finished() => State::NotTranscribed,
+            None if ivars.connection.borrow().is_some() => State::Waiting,
+            None if meeting.has_transcript() => State::Local,
+            None => State::NotTranscribed,
         }
     }
 
@@ -833,6 +923,19 @@ fn transcript_view(meeting: &Meeting, state: &State) -> (Rich, bool) {
             rich::message(&["The transcript will appear here when the recording is transcribed."]),
             false,
         ),
+        None if matches!(
+            state,
+            State::Waiting | State::Uploading | State::Processing(_) | State::Problem(_)
+        ) =>
+        {
+            (
+                rich::message(&[
+                    "Your server transcribes this meeting. The transcript will appear \
+                     here with the notes.",
+                ]),
+                false,
+            )
+        }
         None => (
             rich::message(&[
                 "This recording has no transcript.",
@@ -1132,6 +1235,18 @@ pub fn run() {
     title_dates.setTimeStyle(NSDateFormatterStyle::ShortStyle);
     title_dates.setDoesRelativeDateFormatting(true);
 
+    let managed = managed::server();
+    let mut connection = Connection::load();
+    // A company that moves its Macs to another server signs them out of the old one.
+    if let (Some(managed), Some(current)) = (managed.as_ref(), connection.as_ref())
+        && managed.locked
+        && current.url != managed.url
+    {
+        Connection::forget();
+        connection = None;
+    }
+    let first_sign_in = connection.is_none() && managed.is_some();
+
     let (send_update, updates) = mpsc::channel();
     let sync = server::start(send_update);
 
@@ -1161,12 +1276,14 @@ pub fn run() {
                 reveal,
                 text,
                 sheet,
+                managed,
+                signing_in: RefCell::new(false),
                 row_dates,
                 title_dates,
                 meetings: RefCell::new(Vec::new()),
                 live: RefCell::new(None),
                 uploading: RefCell::new(None),
-                connection: RefCell::new(Connection::load()),
+                connection: RefCell::new(connection),
                 problem: RefCell::new(None),
                 session: RefCell::new(Session::default()),
                 sync,
@@ -1232,6 +1349,10 @@ pub fn run() {
     window.center();
     window.makeKeyAndOrderFront(None);
     window.makeFirstResponder(Some(&ivars.table));
+    // On a Mac its organization set up, the first launch goes straight to signing in.
+    if first_sign_in {
+        controller.open_sheet();
+    }
     app.activate();
     app.run();
     timer.invalidate();
@@ -1264,17 +1385,9 @@ fn connect_sheet(mtm: MainThreadMarker) -> Sheet {
     heading.setFont(Some(&NSFont::systemFontOfSize_weight(17.0, unsafe {
         NSFontWeightSemibold
     })));
-    let help = wrapping(
-        &view,
-        "Your self-hosted Goldcrest server writes the notes. Sign in to it in a browser, open \
-         API Tokens, create a token for this Mac and paste it here.",
-        rect(24.0, 220.0, 412.0, 48.0),
-        12.5,
-        none,
-        mtm,
-    );
+    let help = wrapping(&view, "", rect(24.0, 220.0, 412.0, 48.0), 12.5, none, mtm);
     help.setTextColor(Some(&NSColor::secondaryLabelColor()));
-    for (text, y) in [("Server address", 192.0), ("API token", 132.0)] {
+    for (text, y) in [("Server address", 192.0), ("API token (optional)", 132.0)] {
         let field_label = label(&view, text, rect(24.0, y, 412.0, 16.0), 12.0, none, mtm);
         field_label.setFont(Some(&NSFont::systemFontOfSize_weight(12.0, unsafe {
             NSFontWeightMedium
@@ -1287,7 +1400,7 @@ fn connect_sheet(mtm: MainThreadMarker) -> Sheet {
     token.setPlaceholderString(Some(&NSString::from_str("goldcrest_…")));
     view.addSubview(&token);
     let message = wrapping(&view, "", rect(24.0, 58.0, 412.0, 36.0), 12.0, none, mtm);
-    let connect = button(&view, "Connect", rect(344.0, 14.0, 96.0, 32.0), none, mtm);
+    let connect = button(&view, "Sign In", rect(344.0, 14.0, 96.0, 32.0), none, mtm);
     connect.setKeyEquivalent(&NSString::from_str("\r"));
     let cancel = button(&view, "Cancel", rect(244.0, 14.0, 96.0, 32.0), none, mtm);
     cancel.setKeyEquivalent(&NSString::from_str("\u{1b}"));
@@ -1301,6 +1414,7 @@ fn connect_sheet(mtm: MainThreadMarker) -> Sheet {
     );
     Sheet {
         panel,
+        help,
         address,
         token,
         message,

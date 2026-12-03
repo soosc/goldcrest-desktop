@@ -1,30 +1,57 @@
 use std::fmt::Write as _;
 use std::path::Path;
 
+use serde::{Deserialize, Serialize};
 use whisper_rs::{FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters};
 
 use crate::audio::{SAMPLE_RATE, TrackKind};
 
+/// The transcript as the server takes it, saved beside the readable `transcript.txt`.
+pub const SEGMENTS_FILE: &str = "segments.json";
+
+/// One stretch of speech, timed from the start of the meeting.
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+pub struct TimedText {
+    pub speaker: String,
+    pub starts_at_ms: u64,
+    pub ends_at_ms: u64,
+    pub text: String,
+}
+
+/// Transcribes each track of a meeting, then saves `segments.json` and, last, `transcript.txt`.
 pub fn meeting(model: &Path, folder: &Path, remote_audio: &'static str) -> Result<String, String> {
     let engine = load(model)?;
     let mut segments = Vec::new();
     for track in TrackKind::ALL {
-        segments.extend(wav(
-            &engine,
-            &folder.join(track.file()),
-            track.label(remote_audio),
-        )?);
+        let path = folder.join(track.file());
+        if path.is_file() {
+            segments.extend(wav(&engine, &path, track.label(remote_audio))?);
+        }
     }
-    let transcript = render(segments);
-    let staging = folder.join("transcript.tmp");
-    std::fs::write(&staging, &transcript)
-        .and_then(|_| std::fs::rename(&staging, folder.join("transcript.txt")))
-        .map_err(|error| format!("Couldn’t save the transcript: {error}"))?;
+    segments.sort_by_key(|segment| segment.time);
+    let timed = serde_json::to_vec(&timed(&segments)).map_err(|error| error.to_string())?;
+    save(folder, SEGMENTS_FILE, &timed)?;
+    let transcript = render(&segments);
+    save(folder, "transcript.txt", transcript.as_bytes())?;
     Ok(transcript)
 }
 
+/// Reads the segments a meeting's transcription saved, if it has any.
+pub fn saved_segments(folder: &Path) -> Option<Vec<TimedText>> {
+    serde_json::from_slice(&std::fs::read(folder.join(SEGMENTS_FILE)).ok()?).ok()
+}
+
+fn save(folder: &Path, name: &str, contents: &[u8]) -> Result<(), String> {
+    let staging = folder.join(format!("{name}.tmp"));
+    std::fs::write(&staging, contents)
+        .and_then(|()| std::fs::rename(&staging, folder.join(name)))
+        .map_err(|error| format!("Couldn’t save the transcript: {error}"))
+}
+
 pub fn file(model: &Path, path: &Path) -> Result<String, String> {
-    Ok(render(wav(&load(model)?, path, "Audio")?))
+    let mut segments = wav(&load(model)?, path, "Audio")?;
+    segments.sort_by_key(|segment| segment.time);
+    Ok(render(&segments))
 }
 
 fn load(model: &Path) -> Result<WhisperContext, String> {
@@ -35,8 +62,10 @@ fn load(model: &Path) -> Result<WhisperContext, String> {
         .map_err(|error| format!("Couldn’t load the Whisper model: {error}"))
 }
 
+/// Times are in Whisper's hundredths of a second.
 struct Segment {
     time: u64,
+    end: u64,
     source: &'static str,
     text: String,
 }
@@ -85,8 +114,10 @@ fn wav(engine: &WhisperContext, path: &Path, source: &'static str) -> Result<Vec
                 let text = segment.to_str_lossy().map_err(|error| error.to_string())?;
                 let text = text.trim();
                 if !text.is_empty() {
+                    let time = offset + segment.start_timestamp().max(0) as u64;
                     output.push(Segment {
-                        time: offset + segment.start_timestamp().max(0) as u64,
+                        time,
+                        end: (offset + segment.end_timestamp().max(0) as u64).max(time),
                         source,
                         text: text.into(),
                     });
@@ -98,8 +129,19 @@ fn wav(engine: &WhisperContext, path: &Path, source: &'static str) -> Result<Vec
     Ok(output)
 }
 
-fn render(mut segments: Vec<Segment>) -> String {
-    segments.sort_by_key(|segment| segment.time);
+fn timed(segments: &[Segment]) -> Vec<TimedText> {
+    segments
+        .iter()
+        .map(|segment| TimedText {
+            speaker: segment.source.to_owned(),
+            starts_at_ms: segment.time * 10,
+            ends_at_ms: segment.end * 10,
+            text: segment.text.clone(),
+        })
+        .collect()
+}
+
+fn render(segments: &[Segment]) -> String {
     let mut output = String::new();
     for segment in segments {
         let seconds = segment.time / 100;
@@ -114,4 +156,45 @@ fn render(mut segments: Vec<Segment>) -> String {
         );
     }
     output
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn times_segments_in_milliseconds_and_renders_them() {
+        let segments = [Segment {
+            time: 6_150,
+            end: 6_300,
+            source: "Others",
+            text: "Agreed.".into(),
+        }];
+        assert_eq!(
+            timed(&segments),
+            [TimedText {
+                speaker: "Others".into(),
+                starts_at_ms: 61_500,
+                ends_at_ms: 63_000,
+                text: "Agreed.".into(),
+            }]
+        );
+        assert_eq!(render(&segments), "[00:01:01] Others\nAgreed.\n\n");
+    }
+
+    #[test]
+    fn reads_back_saved_segments() {
+        let folder =
+            std::env::temp_dir().join(format!("goldcrest-segments-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        assert!(saved_segments(&folder).is_none());
+        save(
+            &folder,
+            SEGMENTS_FILE,
+            br#"[{"speaker":"You","starts_at_ms":0,"ends_at_ms":10,"text":"Hi"}]"#,
+        )
+        .unwrap();
+        assert_eq!(saved_segments(&folder).unwrap()[0].text, "Hi");
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
 }

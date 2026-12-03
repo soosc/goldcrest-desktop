@@ -5,16 +5,19 @@ use std::io::Write as _;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use ureq::unversioned::multipart::{Form, Part};
 
 use crate::audio::TrackKind;
-use crate::{Meeting, app_folder, meetings};
+use crate::transcribe::{self, TimedText};
+use crate::{Meeting, app_folder, meetings, model_path};
 
 const CONNECTION_FILE: &str = "connection.json";
+/// The server's settings from its last sync, so a recording that ends offline still knows whether to transcribe here.
+const SETTINGS_FILE: &str = "server_settings.json";
 /// Saved in each meeting's folder once it has been uploaded.
 pub const NOTES_FILE: &str = "notes.json";
 /// The server's limit on the desktop app's draft transcript.
@@ -75,6 +78,43 @@ pub struct Segment {
     pub text: String,
 }
 
+/// How the server wants meetings sent, from `GET /api/v1/settings`, which an admin sets on its Settings page.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Settings {
+    /// `server` to upload the audio for the server to transcribe, or `desktop` to transcribe on this Mac.
+    pub transcription_location: String,
+    /// Whether to upload the audio. Always true when the server transcribes.
+    pub desktop_uploads_audio: bool,
+}
+
+impl Settings {
+    pub fn load() -> Option<Self> {
+        serde_json::from_slice(&fs::read(app_folder()?.join(SETTINGS_FILE)).ok()?).ok()
+    }
+
+    fn save(&self) {
+        if let (Some(folder), Ok(json)) = (app_folder(), serde_json::to_vec_pretty(self)) {
+            let _ = write_private(&folder.join(SETTINGS_FILE), &json);
+        }
+    }
+
+    fn forget() {
+        if let Some(folder) = app_folder() {
+            let _ = fs::remove_file(folder.join(SETTINGS_FILE));
+        }
+    }
+
+    pub fn on_desktop(&self) -> bool {
+        self.transcription_location == "desktop"
+    }
+}
+
+/// Whether a meeting that just ended should be transcribed on this Mac. Only skipped when the Mac is connected to a
+/// server that transcribes for itself; with no server, or one that wants the Mac's transcript, it's done here.
+pub fn transcribes_here(connection: Option<&Connection>, settings: Option<&Settings>) -> bool {
+    !matches!((connection, settings), (Some(_), Some(settings)) if !settings.on_desktop())
+}
+
 impl Remote {
     pub fn processing(&self) -> bool {
         matches!(
@@ -118,16 +158,13 @@ struct ErrorBody {
 
 impl Connection {
     pub fn new(url: &str, token: &str) -> Result<Self, String> {
-        let url = url.trim().trim_end_matches('/');
+        let url = server_url(url)?;
         let token = token.trim();
-        if !(url.starts_with("https://") || url.starts_with("http://")) {
-            return Err("Enter the server’s address, starting with https:// or http://.".into());
-        }
         if token.is_empty() {
             return Err("Paste an API token from the server’s API tokens page.".into());
         }
         Ok(Self {
-            url: url.into(),
+            url,
             token: token.into(),
         })
     }
@@ -148,6 +185,7 @@ impl Connection {
         if let Some(folder) = app_folder() {
             let _ = fs::remove_file(folder.join(CONNECTION_FILE));
         }
+        Settings::forget();
     }
 
     pub fn host(&self) -> &str {
@@ -163,16 +201,48 @@ impl Connection {
             .map(|account| account.email_address)
     }
 
-    pub fn upload(&self, meeting: &Meeting) -> Result<Remote, Failure> {
+    /// The server's settings. `None` from a server too old to have them, which transcribes for itself.
+    pub fn settings(&self) -> Result<Option<Settings>, Failure> {
+        let request = agent().get(format!("{}/api/v1/settings", self.url));
+        match self.authorize(request).call() {
+            Ok(response) if response.status() == 404 => Ok(None),
+            result => self.read::<Settings>(result).map(Some),
+        }
+    }
+
+    /// Sends a finished meeting the way the server's settings ask: the audio for the server to transcribe, or this
+    /// Mac's transcript, with the audio only if the server takes it.
+    pub fn upload(
+        &self,
+        meeting: &Meeting,
+        settings: Option<&Settings>,
+    ) -> Result<Remote, Failure> {
         let started_at = iso8601(meeting.started);
         let mut draft = meeting.transcript().unwrap_or_default();
         if let Some((cut, _)) = draft.char_indices().nth(DRAFT_TRANSCRIPT_LENGTH) {
             draft.truncate(cut);
         }
+        let segments = match settings {
+            Some(settings) if settings.on_desktop() => {
+                let segments = transcribe::saved_segments(&meeting.folder).ok_or_else(|| {
+                    Failure::Rejected("This meeting wasn’t transcribed on this Mac.".into())
+                })?;
+                Some(segments_json(&segments))
+            }
+            _ => None,
+        };
+        let send_audio = settings
+            .is_none_or(|settings| !settings.on_desktop() || settings.desktop_uploads_audio);
         let mut form = Form::new()
             .text("started_at", &started_at)
             .text("draft_transcript", &draft);
+        if let Some(segments) = &segments {
+            form = form.text("transcript_segments", segments);
+        }
         for track in TrackKind::ALL {
+            if !send_audio {
+                break;
+            }
             let path = meeting.folder.join(track.file());
             if !path.is_file() {
                 continue;
@@ -203,6 +273,22 @@ impl Connection {
         let request = agent().post(format!("{}/api/v1/recordings/{id}/processing", self.url));
         self.read::<Envelope>(self.authorize(request).send_empty())
             .map(|envelope| envelope.recording)
+    }
+
+    /// Asks the server to start a browser sign-in for this Mac. Needs no token.
+    fn start_sign_in(&self) -> Result<SignInStart, Failure> {
+        let request = agent()
+            .post(format!("{}/api/v1/device_authorizations", self.url))
+            .header("Accept", "application/json");
+        self.read(request.send_form([("client_name", client_name().as_str())]))
+    }
+
+    /// Checks whether the browser sign-in was approved, and collects the token once it is.
+    fn finish_sign_in(&self, device_code: &str) -> Result<SignInReply, Failure> {
+        let request = agent()
+            .post(format!("{}/api/v1/device_token", self.url))
+            .header("Accept", "application/json");
+        self.read(request.send_form([("device_code", device_code)]))
     }
 
     fn authorize<B>(&self, request: ureq::RequestBuilder<B>) -> ureq::RequestBuilder<B> {
@@ -263,6 +349,56 @@ impl Notes {
     fn save(&self, folder: &Path) -> Result<(), String> {
         let json = serde_json::to_vec_pretty(self).map_err(|error| error.to_string())?;
         write_private(&folder.join(NOTES_FILE), &json).map_err(|error| error.to_string())
+    }
+}
+
+#[derive(Deserialize)]
+struct SignInStart {
+    device_code: String,
+    user_code: String,
+    verification_url_complete: String,
+    expires_in: u64,
+    interval: u64,
+}
+
+/// `202` while the sign-in waits for approval, then `201` with the token.
+#[derive(Deserialize)]
+struct SignInReply {
+    #[serde(default)]
+    api_token: Option<String>,
+    #[serde(default)]
+    email_address: Option<String>,
+}
+
+/// Checks an address the person typed or the organization set, and tidies it to `https://host` form.
+pub fn server_url(url: &str) -> Result<String, String> {
+    let url = url.trim().trim_end_matches('/');
+    if !(url.starts_with("https://") || url.starts_with("http://"))
+        || url.contains(char::is_whitespace)
+    {
+        return Err("Enter the server’s address, starting with https:// or http://.".into());
+    }
+    Ok(url.into())
+}
+
+/// The transcript in the shape the server's `transcript_segments` field takes.
+fn segments_json(segments: &[TimedText]) -> String {
+    serde_json::to_string(segments).unwrap_or_else(|_| "[]".into())
+}
+
+/// What the server calls this Mac's token on its API tokens page, so the person can tell their Macs apart.
+#[expect(
+    deprecated,
+    reason = "NSHost is the only Foundation API for the computer's name"
+)]
+fn client_name() -> String {
+    let computer = objc2_foundation::NSHost::currentHost()
+        .localizedName()
+        .map(|name| name.to_string())
+        .filter(|name| !name.trim().is_empty());
+    match computer {
+        Some(computer) => format!("Goldcrest on {computer}"),
+        None => "Goldcrest desktop app".into(),
     }
 }
 
@@ -333,6 +469,9 @@ pub enum Command {
     /// Look for work now instead of at the next interval.
     Sync,
     Connect(Connection),
+    /// Sign in to the server at this address through the browser.
+    SignIn(String),
+    CancelSignIn,
     Disconnect,
     Retry(PathBuf),
 }
@@ -344,6 +483,11 @@ pub enum Update {
     /// Why syncing is stuck, or None once it works again.
     Problem(Option<String>),
     Connected(Result<(Connection, String), String>),
+    /// The browser sign-in started: show this code, and open this page.
+    SignInCode {
+        code: String,
+        url: String,
+    },
 }
 
 /// Runs the uploads and status checks on a thread of their own, so the window never waits on the network.
@@ -357,8 +501,24 @@ pub fn start(updates: Sender<Update>) -> Sender<Command> {
 
 fn run(commands: &Receiver<Command>, updates: &Sender<Update>) {
     let mut wait = Duration::ZERO;
+    // Dropping the sender stops the sign-in that's waiting for approval.
+    let mut sign_in_cancel: Option<Sender<()>> = None;
     loop {
         match commands.recv_timeout(wait) {
+            Ok(Command::SignIn(url)) => {
+                let (cancel, cancelled) = mpsc::channel();
+                // Replacing an earlier sign-in's sender stops it.
+                drop(sign_in_cancel.replace(cancel));
+                let updates = updates.clone();
+                let _ = std::thread::Builder::new()
+                    .name("sign-in".into())
+                    .spawn(move || sign_in(url, &cancelled, &updates));
+                continue;
+            }
+            Ok(Command::CancelSignIn) => {
+                drop(sign_in_cancel.take());
+                continue;
+            }
             Ok(Command::Connect(connection)) => {
                 let result = connection
                     .account()
@@ -371,7 +531,10 @@ fn run(commands: &Receiver<Command>, updates: &Sender<Update>) {
                     return;
                 }
             }
-            Ok(Command::Disconnect) => Connection::forget(),
+            Ok(Command::Disconnect) => {
+                drop(sign_in_cancel.take());
+                Connection::forget();
+            }
             Ok(Command::Retry(folder)) => retry(&folder, updates),
             Ok(Command::Sync) | Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => return,
@@ -385,21 +548,94 @@ fn run(commands: &Receiver<Command>, updates: &Sender<Update>) {
     }
 }
 
+/// Signs in through the browser: the server gives a code to show and a page to open, then the person approves this
+/// Mac there while this checks back every few seconds.
+fn sign_in(url: String, cancelled: &Receiver<()>, updates: &Sender<Update>) {
+    let anonymous = Connection {
+        url,
+        token: String::new(),
+    };
+    let result = (|| {
+        let start = anonymous.start_sign_in().map_err(Failure::message)?;
+        let _ = updates.send(Update::SignInCode {
+            code: start.user_code,
+            url: start.verification_url_complete,
+        });
+        let deadline = Instant::now() + Duration::from_secs(start.expires_in);
+        let mut interval = Duration::from_secs(start.interval.clamp(1, 60));
+        loop {
+            match cancelled.recv_timeout(interval) {
+                Err(RecvTimeoutError::Timeout) => {}
+                // Cancelled: the window already moved on, so there's nothing to report.
+                _ => return Ok(None),
+            }
+            if Instant::now() > deadline {
+                return Err("The sign-in expired before it was approved. Try again.".to_owned());
+            }
+            match anonymous.finish_sign_in(&start.device_code) {
+                Ok(SignInReply {
+                    api_token: Some(token),
+                    email_address,
+                }) => {
+                    if matches!(cancelled.try_recv(), Err(mpsc::TryRecvError::Disconnected)) {
+                        return Ok(None);
+                    }
+                    let connection = Connection {
+                        url: anonymous.url.clone(),
+                        token,
+                    };
+                    connection.save()?;
+                    return Ok(Some((connection, email_address.unwrap_or_default())));
+                }
+                Ok(_) => {}
+                // A dropped connection or a busy server: wait longer and keep checking until it expires.
+                Err(Failure::Unavailable(_)) => {
+                    interval = (interval * 2).min(Duration::from_secs(30))
+                }
+                Err(Failure::Rejected(message)) => return Err(message),
+            }
+        }
+    })();
+    match result {
+        Ok(Some(connected)) => {
+            let _ = updates.send(Update::Connected(Ok(connected)));
+        }
+        Ok(None) => {}
+        Err(message) => {
+            let _ = updates.send(Update::Connected(Err(message)));
+        }
+    }
+}
+
 /// Uploads finished meetings and refreshes ones the server is still working on. Returns whether any are in progress.
 fn sync(updates: &Sender<Update>) -> Result<bool, ()> {
     let Some(connection) = Connection::load() else {
         let _ = updates.send(Update::Problem(None));
         return Ok(false);
     };
+    let settings = match connection.settings() {
+        Ok(settings) => {
+            match &settings {
+                Some(settings) => settings.save(),
+                None => Settings::forget(),
+            }
+            settings
+        }
+        Err(failure) => {
+            let _ = updates.send(Update::Problem(Some(failure.message())));
+            return Err(());
+        }
+    };
     let mut busy = false;
     for meeting in meetings() {
-        if !meeting.has_transcript() {
+        if !meeting.finished() {
             continue;
         }
         let result = match &meeting.notes {
             None => {
                 let _ = updates.send(Update::Uploading(Some(meeting.folder.clone())));
-                let result = connection.upload(&meeting);
+                let result = transcribe_if_needed(&meeting, settings.as_ref())
+                    .and_then(|()| connection.upload(&meeting, settings.as_ref()));
                 let _ = updates.send(Update::Uploading(None));
                 result
             }
@@ -442,6 +678,17 @@ fn sync(updates: &Sender<Update>) -> Result<bool, ()> {
     }
     let _ = updates.send(Update::Problem(None));
     Ok(busy)
+}
+
+/// A server that wants this Mac's transcript gets one even for a meeting left for the server to transcribe before an
+/// admin changed the setting.
+fn transcribe_if_needed(meeting: &Meeting, settings: Option<&Settings>) -> Result<(), Failure> {
+    if settings.is_some_and(Settings::on_desktop)
+        && transcribe::saved_segments(&meeting.folder).is_none()
+    {
+        transcribe::meeting(&model_path(), &meeting.folder, "Others").map_err(Failure::Rejected)?;
+    }
+    Ok(())
 }
 
 fn retry(folder: &Path, updates: &Sender<Update>) {
@@ -496,6 +743,77 @@ mod tests {
             .unwrap();
         assert_eq!(connection.url, "https://notes.example.com");
         assert_eq!(connection.host(), "notes.example.com");
+    }
+
+    #[test]
+    fn transcribes_on_this_mac_unless_a_connected_server_does_it() {
+        let connection = Connection::new("https://notes.example.com", "goldcrest_x").ok();
+        let server = Settings {
+            transcription_location: "server".into(),
+            desktop_uploads_audio: true,
+        };
+        let desktop = Settings {
+            transcription_location: "desktop".into(),
+            desktop_uploads_audio: false,
+        };
+        assert!(transcribes_here(None, None));
+        assert!(transcribes_here(None, Some(&server)));
+        assert!(transcribes_here(connection.as_ref(), None));
+        assert!(transcribes_here(connection.as_ref(), Some(&desktop)));
+        assert!(!transcribes_here(connection.as_ref(), Some(&server)));
+    }
+
+    #[test]
+    fn tidies_a_server_address() {
+        assert_eq!(
+            server_url(" https://notes.example.com/ ").ok().as_deref(),
+            Some("https://notes.example.com")
+        );
+        assert!(server_url("notes.example.com").is_err());
+        assert!(server_url("https://notes example.com").is_err());
+    }
+
+    #[test]
+    fn reads_the_servers_settings_and_sign_in_replies() {
+        let settings: Settings = serde_json::from_str(
+            r#"{"transcription_location":"desktop","desktop_uploads_audio":false}"#,
+        )
+        .ok()
+        .unwrap();
+        assert!(settings.on_desktop());
+        assert!(!settings.desktop_uploads_audio);
+
+        let start: SignInStart = serde_json::from_str(
+            r#"{"device_code":"d","user_code":"BCDF-GHJK","verification_url":"https://x/device",
+            "verification_url_complete":"https://x/device?code=BCDFGHJK","expires_in":600,"interval":5}"#,
+        )
+        .ok()
+        .unwrap();
+        assert_eq!((start.user_code.as_str(), start.interval), ("BCDF-GHJK", 5));
+
+        let pending: SignInReply = serde_json::from_str(r#"{"status":"pending","interval":5}"#)
+            .ok()
+            .unwrap();
+        assert!(pending.api_token.is_none());
+        let approved: SignInReply =
+            serde_json::from_str(r#"{"api_token":"goldcrest_x","email_address":"a@example.com"}"#)
+                .ok()
+                .unwrap();
+        assert_eq!(approved.api_token.as_deref(), Some("goldcrest_x"));
+    }
+
+    #[test]
+    fn sends_segments_in_the_servers_shape() {
+        let json = segments_json(&[TimedText {
+            speaker: "You".into(),
+            starts_at_ms: 0,
+            ends_at_ms: 1500,
+            text: "Hello".into(),
+        }]);
+        assert_eq!(
+            json,
+            r#"[{"speaker":"You","starts_at_ms":0,"ends_at_ms":1500,"text":"Hello"}]"#
+        );
     }
 
     #[test]
