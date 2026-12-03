@@ -13,6 +13,21 @@ open 'dist/Goldcrest.app'
 
 The first build downloads the approximately 60 MB model and checks its SHA-256 before packaging it. The script ad-hoc signs the app for local use.
 
+An ad-hoc signature changes with every build, so macOS treats each build as a new app and asks for Screen Recording
+and Microphone access again. To keep those grants, sign with a certificate instead:
+
+```sh
+security find-identity -v -p codesigning    # lists the certificates you can sign with
+GOLDCREST_SIGN_IDENTITY='Apple Development' ./script/build-app
+```
+
+A free Apple Development certificate comes from Xcode → Settings → Accounts → Manage Certificates. If
+`find-identity` lists it under "Matching identities" but not as valid, add Apple's
+[WWDR G3 intermediate](https://www.apple.com/certificateauthority/AppleWWDRCAG3.cer) to your login keychain. Export
+`GOLDCREST_SIGN_IDENTITY` in your shell profile to use it for every build. After switching from ad-hoc signing,
+clear the old grants once with `tccutil reset ScreenCapture org.goldcrest.app` and
+`tccutil reset Microphone org.goldcrest.app`.
+
 ## Tests and checks
 
 ```sh

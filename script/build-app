@@ -44,7 +44,9 @@ cp "$model" "$contents/Resources/$model_name"
 cp LICENSE "$contents/Resources/LICENSE"
 cp macos/ThirdPartyNotices.txt "$contents/Resources/ThirdPartyNotices.txt"
 plutil -lint "$contents/Info.plist"
-codesign --force --sign - "$stage/$name"
+# Ad-hoc signatures change with every build, so macOS asks for Screen Recording and Microphone access again each
+# time. Signing with a certificate keeps the app's identity stable; see the README.
+codesign --force --sign "${GOLDCREST_SIGN_IDENTITY:--}" "$stage/$name"
 codesign --verify --strict "$stage/$name"
 if [[ -e "dist/$name" ]]; then
   mv "dist/$name" "$stage/previous.app"
