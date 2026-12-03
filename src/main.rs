@@ -1,5 +1,6 @@
 mod audio;
 mod capture;
+mod managed;
 mod rich;
 mod server;
 mod transcribe;
@@ -10,6 +11,9 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const MODEL: &str = "ggml-base-q5_1.bin";
+/// Written in a recording's folder once the recorder is done with it: the audio is complete, and it was transcribed
+/// on this Mac or left for the server to transcribe.
+pub const RECORDED_FILE: &str = "recorded";
 
 fn main() {
     let arguments: Vec<_> = env::args_os().skip(1).collect();
@@ -75,9 +79,16 @@ pub struct Meeting {
 }
 
 impl Meeting {
-    /// The transcript is written last, so a meeting without one is still recording, still transcribing, or failed.
+    /// The transcript is written last, so a meeting without one is still recording, still transcribing, failed, or
+    /// was left for the server to transcribe.
     pub fn has_transcript(&self) -> bool {
         self.folder.join("transcript.txt").is_file()
+    }
+
+    /// Whether the recorder is done with this meeting, so it can be uploaded. Meetings recorded before the marker
+    /// existed count as done once they have a transcript.
+    pub fn finished(&self) -> bool {
+        self.folder.join(RECORDED_FILE).is_file() || self.has_transcript()
     }
 
     pub fn transcript(&self) -> Option<String> {

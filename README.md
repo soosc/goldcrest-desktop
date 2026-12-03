@@ -40,6 +40,35 @@ Audio tracks and transcripts are stored under `~/Library/Application Support/Gol
 
 The capture module selects Zoom by its macOS bundle identifier. The transcription module reads standard WAV files, so adding another capture source does not require changing Whisper integration.
 
+## Connect to your server
+
+Your self-hosted [goldcrest](https://github.com/soosc/goldcrest) server writes the notes. Click **Connect…** at the
+bottom left, enter the server's address and click **Sign In**. Your browser opens the server's approval page: check that
+it shows the code the app shows, and approve. The app collects its API token and connects. You can paste an API token
+from the server's API Tokens page instead.
+
+Before each upload the app reads the server's settings, which an admin sets on its Settings page:
+
+- **The server transcribes**: the app uploads the audio when the meeting ends and doesn't transcribe it on the Mac.
+- **Macs transcribe**: the app transcribes with Whisper and uploads the transcript, with the audio only if the server
+  takes it.
+
+With no server connected, the app transcribes on the Mac.
+
+### Deploying to your organization's Macs
+
+Set the server address with a configuration profile from your device management (MDM) tool, for the preference domain
+`org.goldcrest.app`:
+
+| Key | Type | Value |
+| --- | --- | --- |
+| `ServerURL` | String | The server's address, like `https://notes.example.com` |
+
+On first launch the app opens the sign-in with that address filled in and locked, so each person only approves their
+Mac in the browser. No tokens or passwords go in the profile. If the profile later names another server, the app signs
+out of the old one. To try it without a profile, run `defaults write org.goldcrest.app ServerURL https://notes.example.com`,
+which fills in the address but doesn't lock it.
+
 ## Contributing and security
 
 [CONTRIBUTING.md](CONTRIBUTING.md) explains how to send a change. To report a vulnerability, follow
