@@ -3,6 +3,7 @@ mod calendar;
 mod capture;
 mod managed;
 mod notepad;
+mod preview;
 mod rich;
 mod server;
 mod transcribe;

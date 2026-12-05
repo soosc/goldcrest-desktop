@@ -27,7 +27,7 @@ pub const NOTES_FILE: &str = "notes.json";
 const DRAFT_TRANSCRIPT_LENGTH: usize = 500_000;
 const RESPONSE_LIMIT: u64 = 20 * 1024 * 1024;
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Connection {
     pub url: String,
     token: String,
@@ -100,6 +100,20 @@ pub struct Segment {
     pub speaker_label: Option<String>,
     pub starts_at_ms: u64,
     pub text: String,
+}
+
+#[derive(Deserialize)]
+pub struct Brief {
+    pub meetings: Vec<BriefMeeting>,
+}
+
+#[derive(Deserialize)]
+pub struct BriefMeeting {
+    pub id: u64,
+    pub title: String,
+    pub held_at: String,
+    pub summary: String,
+    pub open_actions: Vec<ActionItem>,
 }
 
 /// How the server wants meetings sent, from `GET /api/v1/settings`, which an admin sets on its Settings page.
@@ -353,6 +367,30 @@ impl Connection {
         let request = agent().get(format!("{}/api/v1/recordings/{id}", self.url));
         self.read::<Envelope>(self.authorize(request).call())
             .map(|envelope| envelope.recording)
+    }
+
+    pub fn meeting_brief(&self, details: &crate::calendar::Details) -> Result<Brief, Failure> {
+        let names: Vec<_> = details
+            .attendees
+            .iter()
+            .filter(|person| !person.current_user)
+            .filter_map(|person| person.name.as_deref())
+            .collect();
+        let request = agent().post(format!("{}/api/v1/meeting_brief", self.url));
+        let body = serde_json::json!({
+            "title": details.title, "attendee_names": names,
+        })
+        .to_string();
+        let response = self
+            .authorize(request)
+            .header("Content-Type", "application/json")
+            .send(body.as_bytes());
+        match response {
+            Ok(response) if response.status() == 404 => Err(Failure::Rejected(
+                "Update your Goldcrest server to include previous meetings in the brief.".into(),
+            )),
+            result => self.read(result),
+        }
     }
 
     pub fn retry(&self, id: u64) -> Result<Remote, Failure> {

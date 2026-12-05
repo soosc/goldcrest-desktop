@@ -70,6 +70,7 @@ pub struct Event {
     pub starts_at: f64,
     pub ends_at: f64,
     pub details: Details,
+    pub agenda: Option<String>,
 }
 
 #[derive(Default)]
@@ -198,6 +199,9 @@ fn event_details(event: &EKEvent) -> Option<Event> {
             starts_at: event.startDate().timeIntervalSince1970(),
             ends_at: event.endDate().timeIntervalSince1970(),
             details: Details { title, attendees },
+            agenda: event
+                .notes()
+                .map(|notes| notes.to_string().trim().chars().take(1500).collect()),
         })
     }
 }
@@ -230,6 +234,7 @@ mod tests {
         Event {
             starts_at: 5.0,
             ends_at,
+            agenda: None,
             details: Details {
                 title: "Design review".into(),
                 attendees,

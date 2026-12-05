@@ -3,7 +3,7 @@ use std::mem::{MaybeUninit, size_of};
 use std::path::Path;
 use std::ptr::{NonNull, null_mut};
 use std::sync::Mutex;
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
 use std::time::Duration;
 
 use block2::RcBlock;
@@ -27,7 +27,7 @@ use objc2_screen_capture_kit::{
     SCStreamOutput, SCStreamOutputType,
 };
 
-use crate::audio::{Recording, TrackKind};
+use crate::audio::{PreviewChunk, Recording, TrackKind};
 
 pub enum Stop {
     User,
@@ -43,10 +43,11 @@ pub fn record(
     folder: &Path,
     stop: Receiver<Stop>,
     controls: Sender<Stop>,
+    preview: Option<SyncSender<PreviewChunk>>,
     started: impl FnOnce(),
 ) -> Result<Captured, String> {
     microphone_access()?;
-    let recording = Recording::new(folder)?;
+    let recording = Recording::new(folder, preview)?;
     let handler: Retained<AudioOutput> = unsafe {
         msg_send![
             super(AudioOutput::alloc().set_ivars(OutputState {

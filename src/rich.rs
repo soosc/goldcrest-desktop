@@ -5,11 +5,11 @@ use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2_app_kit::{
     NSColor, NSFont, NSFontAttributeName, NSFontWeightMedium, NSFontWeightSemibold,
-    NSForegroundColorAttributeName, NSMutableParagraphStyle, NSParagraphStyleAttributeName,
-    NSTextAlignment, NSTextTab,
+    NSForegroundColorAttributeName, NSLinkAttributeName, NSMutableParagraphStyle,
+    NSParagraphStyleAttributeName, NSTextAlignment, NSTextTab,
 };
 use objc2_foundation::{
-    NSArray, NSAttributedString, NSDictionary, NSMutableAttributedString, NSString,
+    NSArray, NSAttributedString, NSDictionary, NSMutableAttributedString, NSRange, NSString, NSURL,
 };
 
 use crate::server::{NoteBlock, Remote, Segment};
@@ -118,6 +118,72 @@ pub fn message(paragraphs: &[&str]) -> Rich {
     rich
 }
 
+pub fn brief(
+    event: &crate::calendar::Event,
+    when: &str,
+    history: Result<(&crate::server::Brief, &str), &str>,
+) -> Rich {
+    let mut rich = Rich::new();
+    rich.line(when, Look::Muted, Layout::Plain);
+    let attendees = event.details.names().collect::<Vec<_>>();
+    if !attendees.is_empty() {
+        rich.heading("Calendar attendees")
+            .line(&attendees.join(", "), Look::Body, Layout::Plain);
+    }
+    if let Some(agenda) = event.agenda.as_deref().filter(|agenda| !agenda.is_empty()) {
+        rich.heading("Calendar agenda")
+            .line(agenda, Look::Body, Layout::Plain);
+    }
+    rich.heading("Previous meetings");
+    match history {
+        Err(message) => {
+            rich.line(message, Look::Muted, Layout::Plain);
+        }
+        Ok((history, _)) if history.meetings.is_empty() => {
+            rich.line(
+                "No related completed meetings in the last 90 days.",
+                Look::Muted,
+                Layout::Plain,
+            );
+        }
+        Ok((history, address)) => {
+            for meeting in &history.meetings {
+                let start = rich.0.length();
+                let date = meeting
+                    .held_at
+                    .split('T')
+                    .next()
+                    .unwrap_or(&meeting.held_at);
+                let heading = format!("{} · {date}", meeting.title);
+                rich.line(&heading, Look::Speaker, Layout::Speaker);
+                let url = NSString::from_str(&format!("{address}/recordings/{}", meeting.id));
+                if let Some(url) = NSURL::URLWithString(&url) {
+                    let range = NSRange::new(start, rich.0.length() - start - 1);
+                    unsafe {
+                        rich.0
+                            .addAttribute_value_range(NSLinkAttributeName, &url, range)
+                    };
+                }
+                if !meeting.summary.is_empty() {
+                    rich.line(&meeting.summary, Look::Body, Layout::Plain);
+                }
+                for action in &meeting.open_actions {
+                    let mut description = String::from("Open action: ");
+                    description.push_str(&action.description);
+                    if let Some(owner) = &action.owner {
+                        description.push_str(&format!(" · {owner}"));
+                    }
+                    if let Some(date) = &action.due_on {
+                        description.push_str(&format!(" · due {date}"));
+                    }
+                    rich.bullet(&description);
+                }
+            }
+        }
+    }
+    rich
+}
+
 pub fn notes(remote: &Remote) -> Rich {
     let mut rich = Rich::new();
     if !remote.enhanced_notes.is_empty() {
@@ -183,18 +249,46 @@ pub fn notes(remote: &Remote) -> Rich {
 pub fn server_transcript(segments: &[Segment]) -> Rich {
     let mut rich = Rich::new();
     for segment in segments {
-        rich.line(
-            &format!(
-                "{}  ·  {}",
-                segment.speaker_label.as_deref().unwrap_or(&segment.speaker),
-                clock(segment.starts_at_ms / 1000)
-            ),
-            Look::Speaker,
-            Layout::Speaker,
-        )
-        .line(&segment.text, Look::Body, Layout::Plain);
+        transcript_line(
+            &mut rich,
+            segment.speaker_label.as_deref().unwrap_or(&segment.speaker),
+            segment.starts_at_ms,
+            &segment.text,
+        );
     }
     rich
+}
+
+pub fn live_transcript(
+    segments: &[crate::transcribe::TimedText],
+    calendar: Option<&crate::calendar::Details>,
+) -> Rich {
+    let mut rich = message(&["Live preview · Updated as this Mac transcribes"]);
+    let microphone = calendar.and_then(|event| event.speaker_label("You"));
+    let remote = calendar.and_then(|event| event.speaker_label("Others"));
+    for segment in segments {
+        let label = match segment.speaker.as_str() {
+            "You" => microphone.as_deref(),
+            "Others" => remote.as_deref(),
+            _ => None,
+        };
+        transcript_line(
+            &mut rich,
+            label.unwrap_or(&segment.speaker),
+            segment.starts_at_ms,
+            &segment.text,
+        );
+    }
+    rich
+}
+
+fn transcript_line(rich: &mut Rich, speaker: &str, starts_at_ms: u64, text: &str) {
+    rich.line(
+        &format!("{speaker}  ·  {}", clock(starts_at_ms / 1000)),
+        Look::Speaker,
+        Layout::Speaker,
+    )
+    .line(text, Look::Body, Layout::Plain);
 }
 
 /// Styles the transcript this Mac wrote: blocks of `[hh:mm:ss] Speaker` followed by what they said.

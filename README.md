@@ -57,6 +57,10 @@ soon as there's an advisory.
 Audio tracks, transcripts and your typed notes (`typed_notes.json`) are stored under
 `~/Library/Application Support/Goldcrest/Recordings`. The app labels your microphone **You** and remote speakers collectively as **Zoom audio**. Headphones can reduce speech from the call bleeding back into the microphone.
 
+Keep **Live transcript** selected to read speech as it is transcribed on your Mac while recording, in a pane under
+the notepad. The preview updates in roughly eight-second chunks and shows up to 500 recent segments. Goldcrest processes the full recording
+after you stop, according to your server's transcription settings.
+
 The capture module selects Zoom by its macOS bundle identifier. The transcription module reads standard WAV files, so adding another capture source does not require changing Whisper integration.
 
 ## Match recordings to Calendar
@@ -69,6 +73,10 @@ the record button.
 Goldcrest saves the matched title and available attendee display names with the recording and includes them
 when uploading to your server. Calendar can label the microphone with your name, marked “(you)”. If exactly one other person
 was invited, Goldcrest can label the shared call audio with that name and mark it “(invited)”.
+
+Choose a Calendar event and click **Show Brief** to see the agenda, attendees and links to related meetings.
+When connected, Goldcrest sends the event title and guest display names to your server to look up your own
+recent meetings and their open action items. The Calendar agenda is read and displayed on your Mac.
 
 ## Connect to your server
 
