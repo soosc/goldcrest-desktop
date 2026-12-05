@@ -5,7 +5,7 @@ use std::io::Write as _;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -21,6 +21,10 @@ const CONNECTION_FILE: &str = "connection.json";
 const SETTINGS_FILE: &str = "server_settings.json";
 /// The templates the account can use, from the last sync, for the picker beside the notepad.
 const TEMPLATES_FILE: &str = "templates.json";
+/// The events on the account's Google Calendar, which the server reads when the person has connected it there.
+const GOOGLE_EVENTS_FILE: &str = "google_events.json";
+/// How long the Google Calendar events are kept before the sync asks the server again.
+const GOOGLE_EVENTS_AGE: f64 = 300.0;
 /// Saved in each meeting's folder once it has been uploaded.
 pub const NOTES_FILE: &str = "notes.json";
 /// The server's limit on the desktop app's draft transcript.
@@ -159,6 +163,50 @@ impl Templates {
     }
 }
 
+/// The server's answer about the account's Google Calendar, from the last time the sync asked.
+#[derive(Default, Deserialize, Serialize)]
+pub struct GoogleEvents {
+    /// False when the person hasn't connected Google Calendar on the server, or the server can't do it.
+    pub connected: bool,
+    #[serde(default)]
+    pub events: Vec<GoogleEvent>,
+    /// When the sync asked, in seconds since 1970.
+    #[serde(default)]
+    pub fetched_at: f64,
+}
+
+#[derive(Deserialize, Serialize)]
+pub struct GoogleEvent {
+    pub title: String,
+    pub starts_at: f64,
+    pub ends_at: f64,
+    pub agenda: Option<String>,
+    #[serde(default)]
+    pub attendees: Vec<crate::calendar::Attendee>,
+}
+
+impl GoogleEvents {
+    pub fn load() -> Option<Self> {
+        serde_json::from_slice(&fs::read(app_folder()?.join(GOOGLE_EVENTS_FILE)).ok()?).ok()
+    }
+
+    fn save(&self) {
+        if let (Some(folder), Ok(json)) = (app_folder(), serde_json::to_vec(self)) {
+            let _ = write_private(&folder.join(GOOGLE_EVENTS_FILE), &json);
+        }
+    }
+
+    fn forget() {
+        if let Some(folder) = app_folder() {
+            let _ = fs::remove_file(folder.join(GOOGLE_EVENTS_FILE));
+        }
+    }
+
+    fn fresh(&self, now: f64) -> bool {
+        (now - self.fetched_at).abs() < GOOGLE_EVENTS_AGE
+    }
+}
+
 impl Settings {
     pub fn load() -> Option<Self> {
         serde_json::from_slice(&fs::read(app_folder()?.join(SETTINGS_FILE)).ok()?).ok()
@@ -249,6 +297,8 @@ impl Connection {
     pub fn save(&self) -> Result<(), String> {
         let folder = app_folder().ok_or("macOS did not return a home folder.")?;
         let json = serde_json::to_vec_pretty(self).map_err(|error| error.to_string())?;
+        // Another account's calendar mustn't show until this one's has been read.
+        GoogleEvents::forget();
         write_private(&folder.join(CONNECTION_FILE), &json)
             .map_err(|error| format!("Couldn’t save the server settings: {error}"))
     }
@@ -259,6 +309,7 @@ impl Connection {
         }
         Settings::forget();
         Templates::forget();
+        GoogleEvents::forget();
     }
 
     pub fn host(&self) -> &str {
@@ -389,6 +440,18 @@ impl Connection {
             Ok(response) if response.status() == 404 => Err(Failure::Rejected(
                 "Update your Goldcrest server to include previous meetings in the brief.".into(),
             )),
+            result => self.read(result),
+        }
+    }
+
+    /// The events on the account's Google Calendar between two times. Not connected, from a server too old to read it.
+    pub fn google_events(&self, from: f64, until: f64) -> Result<GoogleEvents, Failure> {
+        let request = agent().get(format!(
+            "{}/api/v1/calendar_events?from={}&until={}",
+            self.url, from as i64, until as i64
+        ));
+        match self.authorize(request).call() {
+            Ok(response) if response.status() == 404 => Ok(GoogleEvents::default()),
             result => self.read(result),
         }
     }
@@ -560,6 +623,21 @@ pub(crate) fn write_private(path: &Path, contents: &[u8]) -> std::io::Result<()>
     file.write_all(contents)?;
     file.sync_all()?;
     fs::rename(staging, path)
+}
+
+/// Reads the account's Google Calendar events from the server every few minutes, for matching recordings to meetings.
+/// A failure keeps the last ones.
+fn refresh_google_events(connection: &Connection) {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0.0, |elapsed| elapsed.as_secs_f64());
+    if GoogleEvents::load().is_some_and(|cached| cached.fresh(now)) {
+        return;
+    }
+    if let Ok(mut events) = connection.google_events(now - 12.0 * 3600.0, now + 24.0 * 3600.0) {
+        events.fetched_at = now;
+        events.save();
+    }
 }
 
 /// Formats seconds since 1970 as UTC, like 2026-12-01T15:04:05Z.
@@ -756,6 +834,7 @@ fn sync(updates: &Sender<Update>) -> Result<bool, ()> {
         Ok(None) => Templates::forget(),
         Err(_) => {}
     }
+    refresh_google_events(&connection);
     let mut busy = false;
     for meeting in meetings() {
         if !meeting.finished() {
@@ -862,6 +941,30 @@ mod tests {
         assert_eq!(iso8601(0.0), "1970-01-01T00:00:00Z");
         assert_eq!(iso8601(1_796_144_109.9), "2026-12-01T16:55:09Z");
         assert_eq!(iso8601(951_782_400.0), "2000-02-29T00:00:00Z");
+    }
+
+    #[test]
+    fn reads_the_servers_google_calendar_answer() {
+        let answer: GoogleEvents = serde_json::from_str(
+            r#"{"connected":true,"events":[{"id":"x","title":"Planning","starts_at":1796137200.0,"ends_at":1796139000.0,
+                "agenda":null,"attendees":[{"name":"Sam","current_user":true},{"name":null,"current_user":false}]}]}"#,
+        )
+        .unwrap();
+        assert!(answer.connected);
+        assert_eq!(answer.events[0].title, "Planning");
+        assert_eq!(answer.events[0].attendees.len(), 2);
+        let revoked: GoogleEvents =
+            serde_json::from_str(r#"{"connected":false,"events":[],"error":"Connect it again."}"#)
+                .unwrap();
+        assert!(!revoked.connected);
+        assert!(!revoked.fresh(1_000.0));
+        assert!(
+            GoogleEvents {
+                fetched_at: 900.0,
+                ..revoked
+            }
+            .fresh(1_000.0)
+        );
     }
 
     #[test]
