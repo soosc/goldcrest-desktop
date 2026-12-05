@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use ureq::unversioned::multipart::{Form, Part};
 
 use crate::audio::TrackKind;
+use crate::notepad::TypedNotes;
 use crate::transcribe::{self, TimedText};
 use crate::{Meeting, app_folder, meetings, model_path};
 
@@ -60,6 +61,25 @@ pub struct Remote {
     pub action_items: Vec<ActionItem>,
     #[serde(default)]
     pub transcript: Vec<Segment>,
+    /// What the person typed during the meeting.
+    #[serde(default)]
+    pub notes: Option<String>,
+    /// The notes the server wrote around what was typed.
+    #[serde(default)]
+    pub enhanced_notes: Vec<NoteBlock>,
+}
+
+/// One heading, point or paragraph of the enhanced notes.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+pub struct NoteBlock {
+    /// `heading`, `point` or `paragraph`.
+    pub style: String,
+    #[serde(default)]
+    pub depth: u8,
+    pub text: String,
+    /// Whether the words are the person's own, rather than the server's.
+    #[serde(default)]
+    pub from_notes: bool,
 }
 
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
@@ -238,6 +258,12 @@ impl Connection {
             .text("draft_transcript", &draft);
         if let Some(segments) = &segments {
             form = form.text("transcript_segments", segments);
+        }
+        let typed = TypedNotes::load(&meeting.folder).and_then(|notes| notes.for_upload());
+        if let Some((notes, typed_at)) = &typed {
+            form = form
+                .text("notes", notes)
+                .text("notes_typed_at_ms", typed_at);
         }
         for track in TrackKind::ALL {
             if !send_audio {
@@ -425,7 +451,7 @@ fn field(track: TrackKind) -> &'static str {
 }
 
 /// Writes through a temporary file so a crash never leaves half a file, readable only by this user.
-fn write_private(path: &Path, contents: &[u8]) -> std::io::Result<()> {
+pub(crate) fn write_private(path: &Path, contents: &[u8]) -> std::io::Result<()> {
     let staging = path.with_extension("tmp");
     let mut file = OpenOptions::new()
         .write(true)
@@ -829,5 +855,23 @@ mod tests {
             .recording;
         assert_eq!(remote.action_items[0].owner.as_deref(), Some("Priya"));
         assert!(!remote.processing());
+        assert!(remote.enhanced_notes.is_empty());
+
+        let json = r#"{"recording":{"id":8,"title":"Pricing","status":"ready","notes":"pricing",
+            "enhanced_notes":[{"style":"heading","depth":0,"text":"Pricing","from_notes":true,"transcript_at_ms":[]},
+            {"style":"point","depth":1,"text":"Too high for SMB","from_notes":false,"transcript_at_ms":[61000]}]}}"#;
+        let remote = serde_json::from_str::<Envelope>(json)
+            .ok()
+            .unwrap()
+            .recording;
+        assert_eq!(remote.notes.as_deref(), Some("pricing"));
+        assert_eq!(
+            remote
+                .enhanced_notes
+                .iter()
+                .map(|block| (block.style.as_str(), block.depth, block.from_notes))
+                .collect::<Vec<_>>(),
+            [("heading", 0, true), ("point", 1, false)]
+        );
     }
 }
