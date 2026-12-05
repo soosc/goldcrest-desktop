@@ -2,6 +2,7 @@ mod audio;
 mod calendar;
 mod capture;
 mod managed;
+mod preview;
 mod rich;
 mod server;
 mod transcribe;

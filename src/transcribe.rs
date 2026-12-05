@@ -2,7 +2,9 @@ use std::fmt::Write as _;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
-use whisper_rs::{FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters};
+use whisper_rs::{
+    FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters, WhisperState,
+};
 
 use crate::audio::{SAMPLE_RATE, TrackKind};
 
@@ -54,7 +56,7 @@ pub fn file(model: &Path, path: &Path) -> Result<String, String> {
     Ok(render(&segments, None))
 }
 
-fn load(model: &Path) -> Result<WhisperContext, String> {
+pub(crate) fn load(model: &Path) -> Result<WhisperContext, String> {
     if !model.is_file() {
         return Err("The Whisper model is missing. Rebuild the app with script/build-app.".into());
     }
@@ -84,7 +86,6 @@ fn wav(engine: &WhisperContext, path: &Path, source: &'static str) -> Result<Vec
     let mut output = Vec::new();
     let mut offset = 0u64;
     let mut samples = reader.samples::<i16>();
-    let threads = std::thread::available_parallelism().map_or(2, |count| count.get().min(6));
     let mut state = engine.create_state().map_err(|error| error.to_string())?;
 
     // Keep long meetings bounded in memory and skip chunks with only digital silence.
@@ -98,33 +99,59 @@ fn wav(engine: &WhisperContext, path: &Path, source: &'static str) -> Result<Vec
         if input.is_empty() {
             break;
         }
-        if input.iter().any(|sample| sample.abs() > 0.001) {
-            let mut params = FullParams::new(SamplingStrategy::Greedy { best_of: 1 });
-            params.set_n_threads(threads as i32);
-            params.set_language(None);
-            params.set_print_progress(false);
-            params.set_print_realtime(false);
-            params.set_print_timestamps(false);
-            params.set_print_special(false);
-            params.set_no_context(true);
-            state
-                .full(params, &input)
-                .map_err(|error| error.to_string())?;
-            for segment in state.as_iter() {
-                let text = segment.to_str_lossy().map_err(|error| error.to_string())?;
-                let text = text.trim();
-                if !text.is_empty() {
-                    let time = offset + segment.start_timestamp().max(0) as u64;
-                    output.push(Segment {
-                        time,
-                        end: (offset + segment.end_timestamp().max(0) as u64).max(time),
-                        source,
-                        text: text.into(),
-                    });
-                }
-            }
-        }
+        output.extend(recognize(&mut state, &input, source, offset)?);
         offset += input.len() as u64 * 100 / u64::from(SAMPLE_RATE);
+    }
+    Ok(output)
+}
+
+pub(crate) fn live(
+    state: &mut WhisperState,
+    chunk: crate::audio::PreviewChunk,
+) -> Result<Vec<TimedText>, String> {
+    let offset = chunk.start_sample * 100 / u64::from(SAMPLE_RATE);
+    let input: Vec<_> = chunk
+        .samples
+        .into_iter()
+        .map(|sample| f32::from(sample) / 32768.0)
+        .collect();
+    recognize(state, &input, chunk.track.label("Others"), offset).map(|segments| timed(&segments))
+}
+
+fn recognize(
+    state: &mut WhisperState,
+    input: &[f32],
+    source: &'static str,
+    offset: u64,
+) -> Result<Vec<Segment>, String> {
+    if !input.iter().any(|sample| sample.abs() > 0.001) {
+        return Ok(Vec::new());
+    }
+    let threads = std::thread::available_parallelism().map_or(2, |count| count.get().min(6));
+    let mut params = FullParams::new(SamplingStrategy::Greedy { best_of: 1 });
+    params.set_n_threads(threads as i32);
+    params.set_language(None);
+    params.set_print_progress(false);
+    params.set_print_realtime(false);
+    params.set_print_timestamps(false);
+    params.set_print_special(false);
+    params.set_no_context(true);
+    state
+        .full(params, input)
+        .map_err(|error| error.to_string())?;
+    let mut output = Vec::new();
+    for segment in state.as_iter() {
+        let text = segment.to_str_lossy().map_err(|error| error.to_string())?;
+        let text = text.trim();
+        if !text.is_empty() {
+            let time = offset + segment.start_timestamp().max(0) as u64;
+            output.push(Segment {
+                time,
+                end: (offset + segment.end_timestamp().max(0) as u64).max(time),
+                source,
+                text: text.into(),
+            });
+        }
     }
     Ok(output)
 }

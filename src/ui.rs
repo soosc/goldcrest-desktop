@@ -7,11 +7,12 @@ use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::{AnyObject, NSObjectProtocol, ProtocolObject, Sel};
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
-    NSAlert, NSAlertFirstButtonReturn, NSApplication, NSApplicationActivationPolicy,
-    NSApplicationDelegate, NSApplicationTerminateReply, NSAutoresizingMaskOptions,
-    NSBackingStoreType, NSBezelStyle, NSBorderType, NSBox, NSBoxType, NSButton, NSColor,
-    NSControlSize, NSControlTextEditingDelegate, NSFont, NSFontWeightMedium, NSFontWeightSemibold,
-    NSMenu, NSMenuItem, NSPasteboard, NSPasteboardTypeString, NSPopUpButton, NSScrollView,
+    NSAlert, NSAlertFirstButtonReturn, NSAlertThirdButtonReturn, NSApplication,
+    NSApplicationActivationPolicy, NSApplicationDelegate, NSApplicationTerminateReply,
+    NSAutoresizingMaskOptions, NSBackingStoreType, NSBezelStyle, NSBorderType, NSBox, NSBoxType,
+    NSButton, NSColor, NSControlSize, NSControlStateValueOff, NSControlStateValueOn,
+    NSControlTextEditingDelegate, NSFont, NSFontWeightMedium, NSFontWeightSemibold, NSMenu,
+    NSMenuItem, NSPasteboard, NSPasteboardTypeString, NSPopUpButton, NSScrollView,
     NSSecureTextField, NSSegmentSwitchTracking, NSSegmentedControl, NSTableCellView, NSTableColumn,
     NSTableColumnResizingOptions, NSTableView, NSTableViewColumnAutoresizingStyle,
     NSTableViewDataSource, NSTableViewDelegate, NSTableViewRowSizeStyle, NSTableViewStyle,
@@ -21,24 +22,27 @@ use objc2_app_kit::{
 };
 use objc2_foundation::{
     NSArray, NSDate, NSDateFormatter, NSDateFormatterStyle, NSIndexSet, NSInteger, NSNotification,
-    NSObject, NSPoint, NSRange, NSRect, NSSize, NSString, NSTimer, NSURL,
+    NSObject, NSPoint, NSRange, NSRect, NSSize, NSString, NSTimer, NSURL, NSUserDefaults,
 };
 
 use crate::managed::{self, ManagedServer};
 use crate::rich::{self, Rich};
 use crate::server::{self, Command, Connection, Remote, Settings, Update};
 use crate::{
-    Meeting, RECORDED_FILE, calendar, capture, meetings, model_path, new_recording_folder,
+    Meeting, RECORDED_FILE, calendar, capture, meetings, model_path, new_recording_folder, preview,
     recordings_folder, transcribe,
 };
 
 const ROW_HEIGHT: f64 = 46.0;
 const NOTES_TAB: NSInteger = 0;
+const TRANSCRIPT_TAB: NSInteger = 1;
+const LIVE_TRANSCRIPT_PREFERENCE: &str = "LiveTranscript";
 /// The title the server gives a meeting until its notes are written.
 const UNTITLED: &str = "Untitled meeting";
 
 enum Event {
     Started(PathBuf),
+    Preview(Result<Vec<transcribe::TimedText>, String>),
     Transcribing,
     Finished {
         folder: Option<PathBuf>,
@@ -60,6 +64,27 @@ enum Stage {
 struct Live {
     folder: Option<PathBuf>,
     stage: Stage,
+    preview: Option<LivePreview>,
+}
+
+#[derive(Default)]
+struct LivePreview {
+    segments: Vec<transcribe::TimedText>,
+    error: Option<String>,
+}
+
+impl LivePreview {
+    fn update(&mut self, result: Result<Vec<transcribe::TimedText>, String>) {
+        match result {
+            Ok(segments) => {
+                self.segments.extend(segments);
+                self.segments.sort_by_key(|segment| segment.starts_at_ms);
+                let excess = self.segments.len().saturating_sub(500);
+                self.segments.drain(..excess);
+            }
+            Err(error) => self.error = Some(error),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -99,16 +124,24 @@ struct Sheet {
     disconnect: Retained<NSButton>,
 }
 
+struct BriefRequest {
+    event: calendar::Event,
+    connection: Connection,
+    result: Receiver<Result<server::Brief, String>>,
+}
+
 struct WindowState {
     window: Retained<NSWindow>,
     sidebar: Retained<NSVisualEffectView>,
     divider: Retained<NSBox>,
     page: Retained<NSView>,
     record: Retained<NSButton>,
+    live_transcript: Retained<NSButton>,
     calendar_button: Retained<NSButton>,
     calendar: calendar::Calendar,
     calendar_selection: RefCell<calendar::Selection>,
     calendar_permission: RefCell<Option<Receiver<bool>>>,
+    brief_request: RefCell<Option<BriefRequest>>,
     status: Retained<NSTextField>,
     table: Retained<NSTableView>,
     server_label: Retained<NSTextField>,
@@ -244,6 +277,14 @@ define_class!(
         #[unsafe(method(showConnect:))]
         fn show_connect(&self, _sender: Option<&AnyObject>) { self.open_sheet(); }
 
+        #[unsafe(method(saveLiveTranscriptPreference:))]
+        fn save_live_transcript_preference(&self, _sender: Option<&AnyObject>) {
+            NSUserDefaults::standardUserDefaults().setBool_forKey(
+                self.ivars().live_transcript.state() == NSControlStateValueOn,
+                &NSString::from_str(LIVE_TRANSCRIPT_PREFERENCE),
+            );
+        }
+
         #[unsafe(method(showCalendar:))]
         fn show_calendar(&self, _sender: Option<&AnyObject>) {
             let ivars = self.ivars();
@@ -311,6 +352,7 @@ define_class!(
             self.poll_recording();
             self.poll_sync();
             self.poll_calendar_permission();
+            self.poll_brief();
         }
     }
 );
@@ -374,15 +416,28 @@ impl Controller {
             "Calendar event for your next recording",
         ));
         alert.setInformativeText(&NSString::from_str(
-            "Goldcrest saves the title and attendee names with a matched recording and sends them to your server when it uploads.",
+            "Choose an event for a pre-meeting brief or to attach its title and attendees to your next recording.",
         ));
         alert.setAccessoryView(Some(&picker));
         alert.addButtonWithTitle(&NSString::from_str("Use Selection"));
         alert.addButtonWithTitle(&NSString::from_str("Cancel"));
-        if alert.runModal() != NSAlertFirstButtonReturn {
+        alert
+            .addButtonWithTitle(&NSString::from_str("Show Brief"))
+            .setEnabled(!events.is_empty());
+        let response = alert.runModal();
+        let index = picker.indexOfSelectedItem();
+        if response == NSAlertThirdButtonReturn {
+            if let Some(event) = calendar_event_at(events, index) {
+                self.request_brief(event);
+            } else {
+                self.say("Select a calendar event to open its brief.");
+            }
             return;
         }
-        let (choice, status) = match picker.indexOfSelectedItem() {
+        if response != NSAlertFirstButtonReturn {
+            return;
+        }
+        let (choice, status) = match index {
             0 => (
                 calendar::Selection::Automatic,
                 "Calendar matching is automatic.".into(),
@@ -392,7 +447,7 @@ impl Controller {
                 "The next recording will skip Calendar.".into(),
             ),
             index => {
-                let Some(event) = events.into_iter().nth(index.saturating_sub(2) as usize) else {
+                let Some(event) = calendar_event_at(events, index) else {
                     return;
                 };
                 let status = format!("Next recording: {}", event.details.title);
@@ -401,6 +456,107 @@ impl Controller {
         };
         ivars.calendar_selection.replace(choice);
         self.say(&status);
+    }
+
+    fn request_brief(&self, event: calendar::Event) {
+        let ivars = self.ivars();
+        let connection = ivars.connection.borrow().clone();
+        let Some(connection) = connection else {
+            self.show_brief(
+                &event,
+                Err("Connect your Goldcrest server to include previous meetings."),
+            );
+            return;
+        };
+        let client = connection.clone();
+        let details = event.details.clone();
+        let (send, result) = mpsc::channel();
+        let worker = std::thread::Builder::new()
+            .name("meeting-brief".into())
+            .spawn(move || {
+                let brief = client
+                    .meeting_brief(&details)
+                    .map_err(server::Failure::message);
+                let _ = send.send(brief);
+            });
+        if let Err(error) = worker {
+            self.show_brief(
+                &event,
+                Err(&format!("Couldn’t load previous meetings: {error}")),
+            );
+            return;
+        }
+        ivars.brief_request.replace(Some(BriefRequest {
+            event,
+            connection,
+            result,
+        }));
+        self.say("Loading the pre-meeting brief…");
+        self.refresh_controls();
+    }
+
+    fn poll_brief(&self) {
+        let ivars = self.ivars();
+        if ivars.sheet.panel.isVisible() || ivars.live.borrow().is_some() {
+            return;
+        }
+        let result = ivars
+            .brief_request
+            .borrow()
+            .as_ref()
+            .map(|request| request.result.try_recv());
+        let result = match result {
+            Some(Ok(result)) => result,
+            Some(Err(mpsc::TryRecvError::Disconnected)) => {
+                Err("Couldn’t load previous meetings.".into())
+            }
+            _ => return,
+        };
+        let Some(request) = ivars.brief_request.take() else {
+            return;
+        };
+        self.say("");
+        self.refresh_controls();
+        if ivars.connection.borrow().as_ref() == Some(&request.connection) {
+            self.show_brief(
+                &request.event,
+                result
+                    .as_ref()
+                    .map(|brief| (brief, request.connection.url.as_str()))
+                    .map_err(String::as_str),
+            );
+        }
+    }
+
+    fn show_brief(&self, event: &calendar::Event, history: Result<(&server::Brief, &str), &str>) {
+        let mtm = self.mtm();
+        let start = NSDate::dateWithTimeIntervalSince1970(event.starts_at);
+        let when = self.ivars().title_dates.stringFromDate(&start).to_string();
+        let content = rich::brief(event, &when, history);
+        let scroll = NSScrollView::initWithFrame(mtm.alloc(), rect(0.0, 0.0, 480.0, 300.0));
+        scroll.setHasVerticalScroller(true);
+        scroll.setAutohidesScrollers(true);
+        let text = NSTextView::initWithFrame(
+            mtm.alloc(),
+            NSRect::new(NSPoint::ZERO, scroll.contentSize()),
+        );
+        text.setEditable(false);
+        text.setSelectable(true);
+        text.setVerticallyResizable(true);
+        text.setHorizontallyResizable(false);
+        text.setTextContainerInset(NSSize::new(8.0, 8.0));
+        if let Some(container) = unsafe { text.textContainer() } {
+            container.setWidthTracksTextView(true);
+        }
+        if let Some(storage) = unsafe { text.textStorage() } {
+            storage.setAttributedString(content.text());
+        }
+        scroll.setDocumentView(Some(&text));
+        let alert = NSAlert::new(mtm);
+        alert.setMessageText(&NSString::from_str(&event.details.title));
+        alert.setAccessoryView(Some(&scroll));
+        alert.addButtonWithTitle(&NSString::from_str("Done"));
+        alert.runModal();
     }
 
     fn open_sheet(&self) {
@@ -453,6 +609,8 @@ impl Controller {
         }
         let model = model_path();
         let ivars = self.ivars();
+        let live_preview = ivars.live_transcript.state() == NSControlStateValueOn;
+        ivars.brief_request.replace(None);
         let calendar_selection = ivars.calendar_selection.take();
         let calendar =
             calendar_selection.details(&ivars.calendar, NSDate::now().timeIntervalSince1970());
@@ -472,12 +630,33 @@ impl Controller {
                         if let Some(details) = &calendar {
                             details.save(&path)?;
                         }
+                        let mut preview = None;
+                        if live_preview {
+                            let publish = send_event.clone();
+                            match preview::Worker::start(model.clone(), move |update| {
+                                let _ = publish.send(Event::Preview(update));
+                            }) {
+                                Ok(worker) => preview = Some(worker),
+                                Err(error) => {
+                                    let _ = send_event.send(Event::Preview(Err(error)));
+                                }
+                            }
+                        }
                         let started = path.clone();
-                        let captured =
-                            capture::record(capture.filter, &path, stop, controls, || {
+                        let captured = capture::record(
+                            capture.filter,
+                            &path,
+                            stop,
+                            controls,
+                            preview.as_ref().map(|worker| worker.input.clone()),
+                            || {
                                 let _ = send_event.send(Event::Started(started));
-                            })?;
-                        warning = captured.warning;
+                            },
+                        );
+                        if let Some(worker) = preview {
+                            worker.stop();
+                        }
+                        warning = captured?.warning;
                         let transcript = if transcribe_here {
                             let _ = send_event.send(Event::Transcribing);
                             transcribe::meeting(&model, &path, "Others").map(Some)
@@ -508,6 +687,7 @@ impl Controller {
         self.ivars().live.replace(Some(Live {
             folder: None,
             stage: Stage::Starting,
+            preview: live_preview.then(LivePreview::default),
         }));
         self.say("");
         self.refresh_controls();
@@ -521,12 +701,27 @@ impl Controller {
         };
         match event {
             Some(Ok(Event::Started(folder))) => {
-                self.ivars().live.replace(Some(Live {
-                    folder: Some(folder),
-                    stage: Stage::Recording(Instant::now()),
-                }));
+                if let Some(live) = self.ivars().live.borrow_mut().as_mut() {
+                    live.folder = Some(folder.clone());
+                    live.stage = Stage::Recording(Instant::now());
+                    if live.preview.is_some() {
+                        self.ivars().tabs.setSelectedSegment(TRANSCRIPT_TAB);
+                    }
+                }
                 self.refresh_controls();
-                self.reload(Selection::Keep);
+                self.reload(Selection::Folder(folder));
+            }
+            Some(Ok(Event::Preview(result))) => {
+                if let Some(preview) = self
+                    .ivars()
+                    .live
+                    .borrow_mut()
+                    .as_mut()
+                    .and_then(|live| live.preview.as_mut())
+                {
+                    preview.update(result);
+                }
+                self.show_selected();
             }
             Some(Ok(Event::Transcribing)) => {
                 self.set_stage(Stage::Transcribing);
@@ -677,9 +872,12 @@ impl Controller {
             button.setEnabled(enabled);
             button.setBezelColor(Some(&color));
         }
-        ivars
-            .calendar_button
-            .setEnabled(stage.is_none() && ivars.calendar_permission.borrow().is_none());
+        ivars.calendar_button.setEnabled(
+            stage.is_none()
+                && ivars.calendar_permission.borrow().is_none()
+                && ivars.brief_request.borrow().is_none(),
+        );
+        ivars.live_transcript.setEnabled(stage.is_none());
         let (heading, body) = match stage {
             None => (
                 "Record a meeting".to_owned(),
@@ -779,13 +977,7 @@ impl Controller {
 
     fn show_selected(&self) {
         let ivars = self.ivars();
-        let selected = self.selected(|meeting| meeting.folder.clone());
-        let live = ivars.live.borrow().as_ref().map(|live| live.folder.clone());
-        let welcome = match (&selected, live) {
-            (None, _) => true,
-            (Some(folder), Some(live)) => live.as_ref() == Some(folder),
-            (Some(_), None) => false,
-        };
+        let welcome = self.selected(|_| ()).is_none();
         ivars.welcome.setHidden(!welcome);
         ivars.detail.setHidden(welcome);
         if !welcome {
@@ -812,7 +1004,11 @@ impl Controller {
         ivars
             .retry
             .setHidden(!matches!(state, State::Problem(_) | State::Failed(..)));
-        let (text, copyable) = if ivars.tabs.selectedSegment() == NOTES_TAB {
+        let live_transcript =
+            matches!(state, State::Live(_)) && ivars.tabs.selectedSegment() == TRANSCRIPT_TAB;
+        let (text, copyable) = if live_transcript {
+            self.live_transcript(meeting)
+        } else if ivars.tabs.selectedSegment() == NOTES_TAB {
             self.notes_view(&state)
         } else {
             transcript_view(meeting, &state)
@@ -823,9 +1019,44 @@ impl Controller {
             if let Some(storage) = unsafe { ivars.text.textStorage() } {
                 storage.setAttributedString(text.text());
             }
-            ivars.text.setSelectedRange(NSRange::new(0, 0));
-            ivars.text.scrollRangeToVisible(NSRange::new(0, 0));
+            let position = if live_transcript {
+                text.text().length()
+            } else {
+                0
+            };
+            let range = NSRange::new(position, 0);
+            ivars.text.setSelectedRange(range);
+            ivars.text.scrollRangeToVisible(range);
         }
+    }
+
+    fn live_transcript(&self, meeting: &Meeting) -> (Rich, bool) {
+        let live = self.ivars().live.borrow();
+        if let Some(preview) = live.as_ref().and_then(|live| live.preview.as_ref()) {
+            if let Some(error) = &preview.error {
+                return (
+                    rich::message(&[
+                        "Live transcription stopped. The recording will continue.",
+                        error,
+                    ]),
+                    false,
+                );
+            }
+            if !preview.segments.is_empty() {
+                return (
+                    rich::live_transcript(&preview.segments, meeting.calendar.as_ref()),
+                    true,
+                );
+            }
+            return (
+                rich::message(&["Listening for speech. The transcript updates every few seconds."]),
+                false,
+            );
+        }
+        (
+            rich::message(&["The transcript will appear after this recording is processed."]),
+            false,
+        )
     }
 
     fn notes_view(&self, state: &State) -> (Rich, bool) {
@@ -1008,6 +1239,14 @@ impl Controller {
     }
 }
 
+fn calendar_event_at(
+    events: Vec<calendar::Event>,
+    picker_index: NSInteger,
+) -> Option<calendar::Event> {
+    let index = usize::try_from(picker_index.checked_sub(2)?).ok()?;
+    events.into_iter().nth(index)
+}
+
 fn status_text(state: &State) -> &'static str {
     match state {
         State::Live(Stage::Transcribing) => "Transcribing…",
@@ -1132,10 +1371,29 @@ pub fn run() {
         top | wide,
         mtm,
     );
+    let live_transcript = unsafe {
+        NSButton::checkboxWithTitle_target_action(
+            &NSString::from_str("Live transcript"),
+            None,
+            None,
+            mtm,
+        )
+    };
+    live_transcript.setFrame(rect(18.0, height - 116.0, left - 36.0, 24.0));
+    live_transcript.setAutoresizingMask(top | wide);
+    let key = NSString::from_str(LIVE_TRANSCRIPT_PREFERENCE);
+    let preferences = NSUserDefaults::standardUserDefaults();
+    let enabled = preferences.objectForKey(&key).is_none() || preferences.boolForKey(&key);
+    live_transcript.setState(if enabled {
+        NSControlStateValueOn
+    } else {
+        NSControlStateValueOff
+    });
+    sidebar.addSubview(&live_transcript);
     let status = wrapping(
         &sidebar,
         "",
-        rect(18.0, height - 132.0, left - 36.0, 40.0),
+        rect(18.0, height - 159.0, left - 36.0, 40.0),
         12.0,
         top | wide,
         mtm,
@@ -1144,7 +1402,7 @@ pub fn run() {
     let heading = label(
         &sidebar,
         "Meetings",
-        rect(18.0, height - 154.0, left - 36.0, 16.0),
+        rect(18.0, height - 181.0, left - 36.0, 16.0),
         11.0,
         top | wide,
         mtm,
@@ -1154,7 +1412,7 @@ pub fn run() {
     })));
     heading.setTextColor(Some(&NSColor::secondaryLabelColor()));
 
-    let list = NSScrollView::initWithFrame(mtm.alloc(), rect(0.0, 46.0, left, height - 206.0));
+    let list = NSScrollView::initWithFrame(mtm.alloc(), rect(0.0, 46.0, left, height - 233.0));
     list.setAutoresizingMask(wide | tall);
     list.setHasVerticalScroller(true);
     list.setAutohidesScrollers(true);
@@ -1385,10 +1643,12 @@ pub fn run() {
                 divider,
                 page,
                 record,
+                live_transcript,
                 calendar_button,
                 calendar: calendar::Calendar::new(),
                 calendar_selection: RefCell::default(),
                 calendar_permission: RefCell::default(),
+                brief_request: RefCell::default(),
                 status,
                 table,
                 server_label,
@@ -1427,6 +1687,7 @@ pub fn run() {
     let target: &AnyObject = &controller;
     for (control, action) in [
         (&*ivars.record, sel!(toggleRecording:)),
+        (&ivars.live_transcript, sel!(saveLiveTranscriptPreference:)),
         (&ivars.calendar_button, sel!(showCalendar:)),
         (&ivars.welcome_record, sel!(toggleRecording:)),
         (&ivars.welcome_connect, sel!(showConnect:)),

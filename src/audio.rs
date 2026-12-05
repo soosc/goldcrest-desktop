@@ -1,8 +1,10 @@
 use std::fs::File;
 use std::io::BufWriter;
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::SyncSender;
 
 pub const SAMPLE_RATE: u32 = 16_000;
+const PREVIEW_SAMPLES: usize = SAMPLE_RATE as usize * 8;
 
 #[derive(Clone, Copy)]
 pub enum TrackKind {
@@ -42,13 +44,13 @@ pub struct Recording {
 }
 
 impl Recording {
-    pub fn new(folder: &Path) -> Result<Self, String> {
+    pub fn new(folder: &Path, preview: Option<SyncSender<PreviewChunk>>) -> Result<Self, String> {
         Ok(Self {
             folder: folder.into(),
             origin: None,
             tracks: [
-                Track::new(&folder.join(TrackKind::Microphone.file()))?,
-                Track::new(&folder.join(TrackKind::Meeting.file()))?,
+                Track::new(folder, TrackKind::Microphone, preview.clone())?,
+                Track::new(folder, TrackKind::Meeting, preview)?,
             ],
         })
     }
@@ -91,23 +93,34 @@ struct Track {
     rate: u32,
     remaining: u32,
     sum: f64,
+    preview: Option<PreviewTrack>,
 }
 
 impl Track {
-    fn new(path: &Path) -> Result<Self, String> {
+    fn new(
+        folder: &Path,
+        track: TrackKind,
+        preview: Option<SyncSender<PreviewChunk>>,
+    ) -> Result<Self, String> {
         let spec = hound::WavSpec {
             channels: 1,
             sample_rate: SAMPLE_RATE,
             bits_per_sample: 16,
             sample_format: hound::SampleFormat::Int,
         };
-        let writer = hound::WavWriter::create(path, spec).map_err(|error| error.to_string())?;
+        let writer = hound::WavWriter::create(folder.join(track.file()), spec)
+            .map_err(|error| error.to_string())?;
         Ok(Self {
             writer,
             written: 0,
             rate: 0,
             remaining: 0,
             sum: 0.0,
+            preview: preview.map(|sender| PreviewTrack {
+                sender,
+                track,
+                samples: Vec::with_capacity(PREVIEW_SAMPLES),
+            }),
         })
     }
 
@@ -154,8 +167,39 @@ impl Track {
         self.writer
             .write_sample(sample)
             .map_err(|error| error.to_string())?;
+        if let Some(preview) = self.preview.as_mut() {
+            preview.push(sample, self.written);
+        }
         self.written += 1;
         Ok(())
+    }
+}
+
+pub struct PreviewChunk {
+    pub track: TrackKind,
+    pub start_sample: u64,
+    pub samples: Vec<i16>,
+}
+
+struct PreviewTrack {
+    sender: SyncSender<PreviewChunk>,
+    track: TrackKind,
+    samples: Vec<i16>,
+}
+
+impl PreviewTrack {
+    fn push(&mut self, sample: i16, position: u64) {
+        self.samples.push(sample);
+        if self.samples.len() == PREVIEW_SAMPLES {
+            let start_sample = position + 1 - PREVIEW_SAMPLES as u64;
+            let samples = std::mem::replace(&mut self.samples, Vec::with_capacity(PREVIEW_SAMPLES));
+            // Recording must keep up even when the preview worker has fallen behind.
+            let _ = self.sender.try_send(PreviewChunk {
+                track: self.track,
+                start_sample,
+                samples,
+            });
+        }
     }
 }
 
@@ -168,7 +212,7 @@ mod tests {
         let folder =
             std::env::temp_dir().join(format!("goldcrest-audio-test-{}", std::process::id()));
         std::fs::create_dir(&folder).unwrap();
-        let mut recording = Recording::new(&folder).unwrap();
+        let mut recording = Recording::new(&folder, None).unwrap();
         recording
             .append(TrackKind::Microphone, 1.0, 48_000, &[0.5; 480])
             .unwrap();
@@ -191,5 +235,30 @@ mod tests {
         assert_eq!(microphone, vec![16_383; 160]);
         assert_eq!(meeting[..800], [0; 800]);
         assert_eq!(meeting[800..], [8_191; 160]);
+    }
+
+    #[test]
+    fn preview_chunks_keep_track_time_without_blocking_capture() {
+        let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+        let mut track = PreviewTrack {
+            sender,
+            track: TrackKind::Meeting,
+            samples: Vec::new(),
+        };
+        for position in 0..PREVIEW_SAMPLES as u64 * 2 {
+            track.push(123, position);
+        }
+        let chunk = receiver.try_recv().unwrap();
+        assert!(matches!(chunk.track, TrackKind::Meeting));
+        assert_eq!(chunk.start_sample, 0);
+        assert_eq!(chunk.samples, vec![123; PREVIEW_SAMPLES]);
+        assert!(receiver.try_recv().is_err());
+        for position in PREVIEW_SAMPLES as u64 * 2..PREVIEW_SAMPLES as u64 * 3 {
+            track.push(456, position);
+        }
+        assert_eq!(
+            receiver.try_recv().unwrap().start_sample,
+            PREVIEW_SAMPLES as u64 * 2
+        );
     }
 }
