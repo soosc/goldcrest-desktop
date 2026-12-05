@@ -49,9 +49,13 @@ soon as there's an advisory.
 
 1. Join a meeting in the Zoom desktop app and let participants know you plan to transcribe it.
 2. Click **Start Recording**. If the macOS sharing picker opens, select **Zoom Workplace**. Grant Microphone access when prompted. On macOS 15.0–15.1, grant **Screen & System Audio Recording** access in System Settings and reopen the app if ScreenCaptureKit asks for it.
-3. Click **Stop Recording**. The transcript appears when local processing finishes. Use **Copy** or **Show in Finder** to retrieve it.
+3. Type notes while it records, in any shorthand. If your server has templates, pick the one that fits the meeting,
+   such as a standup or a customer call, from the menu beside the notes. Each line remembers when you started it, so your server knows which
+   part of the conversation it's about.
+4. Click **Stop Recording**. The transcript appears when local processing finishes. Use **Copy** or **Show in Finder** to retrieve it.
 
-Audio tracks and transcripts are stored under `~/Library/Application Support/Goldcrest/Recordings`. The app labels your microphone **You** and remote speakers collectively as **Zoom audio**. Headphones can reduce speech from the call bleeding back into the microphone.
+Audio tracks, transcripts and your typed notes (`typed_notes.json`) are stored under
+`~/Library/Application Support/Goldcrest/Recordings`. The app labels your microphone **You** and remote speakers collectively as **Zoom audio**. Headphones can reduce speech from the call bleeding back into the microphone.
 
 The capture module selects Zoom by its macOS bundle identifier. The transcription module reads standard WAV files, so adding another capture source does not require changing Whisper integration.
 
@@ -72,6 +76,9 @@ Your self-hosted [goldcrest](https://github.com/soosc/goldcrest) server writes t
 bottom left, enter the server's address and click **Sign In**. Your browser opens the server's approval page: check that
 it shows the code the app shows, and approve. The app collects its API token and connects. You can paste an API token
 from the server's API Tokens page instead.
+
+Your typed notes go up with the meeting. The server writes the notes around them: your lines in your words, filled in
+from the transcript. In the Notes tab your own words are in full color and what the server added is lighter.
 
 Before each upload the app reads the server's settings, which an admin sets on its Settings page:
 
