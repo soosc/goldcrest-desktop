@@ -11,13 +11,13 @@ use objc2_app_kit::{
     NSApplicationTerminateReply, NSAutoresizingMaskOptions, NSBackingStoreType, NSBezelStyle,
     NSBorderType, NSBox, NSBoxType, NSButton, NSColor, NSControlSize, NSControlTextEditingDelegate,
     NSFont, NSFontWeightMedium, NSFontWeightSemibold, NSMenu, NSMenuItem, NSPasteboard,
-    NSPasteboardTypeString, NSScrollView, NSSecureTextField, NSSegmentSwitchTracking,
-    NSSegmentedControl, NSTableCellView, NSTableColumn, NSTableColumnResizingOptions, NSTableView,
-    NSTableViewColumnAutoresizingStyle, NSTableViewDataSource, NSTableViewDelegate,
-    NSTableViewRowSizeStyle, NSTableViewStyle, NSTextAlignment, NSTextDelegate, NSTextField,
-    NSTextView, NSTextViewDelegate, NSView, NSVisualEffectBlendingMode, NSVisualEffectMaterial,
-    NSVisualEffectState, NSVisualEffectView, NSWindow, NSWindowDelegate, NSWindowStyleMask,
-    NSWorkspace,
+    NSPasteboardTypeString, NSPopUpButton, NSScrollView, NSSecureTextField,
+    NSSegmentSwitchTracking, NSSegmentedControl, NSTableCellView, NSTableColumn,
+    NSTableColumnResizingOptions, NSTableView, NSTableViewColumnAutoresizingStyle,
+    NSTableViewDataSource, NSTableViewDelegate, NSTableViewRowSizeStyle, NSTableViewStyle,
+    NSTextAlignment, NSTextDelegate, NSTextField, NSTextView, NSTextViewDelegate, NSView,
+    NSVisualEffectBlendingMode, NSVisualEffectMaterial, NSVisualEffectState, NSVisualEffectView,
+    NSWindow, NSWindowDelegate, NSWindowStyleMask, NSWorkspace,
 };
 use objc2_foundation::{
     NSArray, NSDate, NSDateFormatter, NSDateFormatterStyle, NSIndexSet, NSInteger, NSNotification,
@@ -25,9 +25,9 @@ use objc2_foundation::{
 };
 
 use crate::managed::{self, ManagedServer};
-use crate::notepad::TypedNotes;
+use crate::notepad::{self, TypedNotes};
 use crate::rich::{self, Rich};
-use crate::server::{self, Command, Connection, Remote, Settings, Update};
+use crate::server::{self, Command, Connection, Remote, Settings, Templates, Update};
 use crate::{
     Meeting, RECORDED_FILE, capture, meetings, model_path, new_recording_folder, recordings_folder,
     transcribe,
@@ -123,6 +123,12 @@ struct WindowState {
     notepad_hint: Retained<NSTextField>,
     notepad_text: Retained<NSTextView>,
     typed: RefCell<TypedNotes>,
+    template_label: Retained<NSTextField>,
+    template_picker: Retained<NSPopUpButton>,
+    /// The key of each item in the template picker, in order; empty for no template.
+    template_keys: RefCell<Vec<String>>,
+    /// The template picked for the meeting being recorded, if the person changed it.
+    picked_template: RefCell<Option<String>>,
     detail: Retained<NSView>,
     title: Retained<NSTextField>,
     details: Retained<NSTextField>,
@@ -248,6 +254,15 @@ define_class!(
                 let _ = self.ivars().sync.send(Command::Retry(folder));
                 self.say("Trying again…");
             }
+        }
+
+        #[unsafe(method(chooseTemplate:))]
+        fn choose_template(&self, _sender: Option<&AnyObject>) {
+            let ivars = self.ivars();
+            let index = usize::try_from(ivars.template_picker.indexOfSelectedItem()).ok();
+            let key = index.and_then(|index| ivars.template_keys.borrow().get(index).cloned());
+            ivars.picked_template.replace(key);
+            self.save_template();
         }
 
         #[unsafe(method(switchTab:))]
@@ -417,6 +432,8 @@ impl Controller {
             started: None,
         }));
         self.ivars().typed.replace(TypedNotes::default());
+        self.ivars().picked_template.replace(None);
+        self.fill_template_picker();
         self.ivars().notepad_text.setString(&NSString::from_str(""));
         self.say("");
         self.refresh_controls();
@@ -424,6 +441,53 @@ impl Controller {
         self.ivars()
             .window
             .makeFirstResponder(Some(&self.ivars().notepad_text));
+    }
+
+    /// Lists the account's templates beside the notepad, with its default picked. Hidden without a server that has
+    /// templates.
+    fn fill_template_picker(&self) {
+        let ivars = self.ivars();
+        let templates = Templates::load().filter(|templates| {
+            ivars.connection.borrow().is_some() && !templates.templates.is_empty()
+        });
+        ivars.template_picker.setHidden(templates.is_none());
+        ivars.template_label.setHidden(templates.is_none());
+        let (Some(templates), Some(menu)) = (templates, ivars.template_picker.menu()) else {
+            ivars.template_keys.replace(Vec::new());
+            return;
+        };
+        menu.removeAllItems();
+        menu.setAutoenablesItems(false);
+        let mut keys = vec![String::new()];
+        menu.addItem(&picker_item("No template", self.mtm()));
+        for template in &templates.templates {
+            menu.addItem(&picker_item(&template.name, self.mtm()));
+            keys.push(template.key.clone());
+        }
+        let selected = templates
+            .default
+            .and_then(|default| keys.iter().position(|key| *key == default))
+            .unwrap_or(0);
+        ivars
+            .template_picker
+            .selectItemAtIndex(selected as NSInteger);
+        ivars.template_keys.replace(keys);
+    }
+
+    /// Saves the picked template in the meeting's folder once it has one, for the upload.
+    fn save_template(&self) {
+        let ivars = self.ivars();
+        let picked = ivars.picked_template.borrow();
+        let live = ivars.live.borrow();
+        let connection = ivars.connection.borrow();
+        if let (Some(key), Some(folder), Some(connection)) = (
+            picked.as_deref(),
+            live.as_ref().and_then(|live| live.folder.as_deref()),
+            connection.as_ref(),
+        ) && let Err(error) = notepad::save_template(folder, &connection.url, key)
+        {
+            self.say(&error);
+        }
     }
 
     /// Keeps the typed notes and when each line was typed, and saves them in the meeting's folder once it has one.
@@ -466,6 +530,7 @@ impl Controller {
                     stage: Stage::Recording(started),
                     started: Some(started),
                 }));
+                self.save_template();
                 self.refresh_controls();
                 self.reload(Selection::Keep);
             }
@@ -1225,7 +1290,7 @@ pub fn run() {
     let notepad_title = label(
         &notepad,
         "",
-        rect(32.0, height - 60.0, page_width - 64.0, 30.0),
+        rect(32.0, height - 60.0, page_width - 360.0, 30.0),
         22.0,
         top | wide,
         mtm,
@@ -1242,6 +1307,25 @@ pub fn run() {
         mtm,
     );
     notepad_hint.setTextColor(Some(&NSColor::secondaryLabelColor()));
+    let template_label = label(
+        &notepad,
+        "Template",
+        rect(page_width - 320.0, height - 53.0, 64.0, 18.0),
+        12.0,
+        top | right,
+        mtm,
+    );
+    template_label.setTextColor(Some(&NSColor::secondaryLabelColor()));
+    template_label.setAlignment(NSTextAlignment::Right);
+    let template_picker = NSPopUpButton::initWithFrame_pullsDown(
+        mtm.alloc(),
+        rect(page_width - 250.0, height - 58.0, 220.0, 26.0),
+        false,
+    );
+    template_picker.setAutoresizingMask(top | right);
+    template_picker.setHidden(true);
+    template_label.setHidden(true);
+    notepad.addSubview(&template_picker);
     let notepad_text = text_view(
         &notepad,
         rect(16.0, 0.0, page_width - 16.0, height - 98.0),
@@ -1367,6 +1451,10 @@ pub fn run() {
                 notepad_hint,
                 notepad_text,
                 typed: RefCell::new(TypedNotes::default()),
+                template_label,
+                template_picker,
+                template_keys: RefCell::new(Vec::new()),
+                picked_template: RefCell::new(None),
                 detail,
                 title,
                 details,
@@ -1402,6 +1490,7 @@ pub fn run() {
         (&ivars.copy, sel!(copyText:)),
         (&ivars.reveal, sel!(revealMeeting:)),
         (&ivars.retry, sel!(retryMeeting:)),
+        (&ivars.template_picker, sel!(chooseTemplate:)),
         (&ivars.sheet.connect, sel!(connect:)),
         (&ivars.sheet.disconnect, sel!(disconnect:)),
     ] {
@@ -1648,6 +1737,18 @@ fn install_menu(app: &NSApplication, mtm: MainThreadMarker) {
         bar.addItem(&item);
     }
     app.setMainMenu(Some(&bar));
+}
+
+/// An item in a pop-up button's menu, which sends the button's own action.
+fn picker_item(name: &str, mtm: MainThreadMarker) -> Retained<NSMenuItem> {
+    unsafe {
+        NSMenuItem::initWithTitle_action_keyEquivalent(
+            mtm.alloc(),
+            &NSString::from_str(name),
+            None,
+            &NSString::from_str(""),
+        )
+    }
 }
 
 fn menu_item(name: &str, action: Sel, key: &str, mtm: MainThreadMarker) -> Retained<NSMenuItem> {

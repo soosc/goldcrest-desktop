@@ -7,6 +7,8 @@ use serde::{Deserialize, Serialize};
 
 /// Saved in the meeting's folder as the person types, so nothing is lost if the app quits.
 pub const TYPED_NOTES_FILE: &str = "typed_notes.json";
+/// The template picked for the meeting, saved in its folder.
+const TEMPLATE_FILE: &str = "template.json";
 /// The server's limits on typed notes.
 const NOTES_LENGTH: usize = 50_000;
 const MAX_LINES: usize = 10_000;
@@ -92,6 +94,32 @@ impl TypedNotes {
     }
 }
 
+/// The template someone picked for a meeting. Keys belong to one server, so it remembers which.
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+struct TemplateChoice {
+    server: String,
+    /// A template's key, or empty for no template.
+    key: String,
+}
+
+pub fn save_template(folder: &Path, server: &str, key: &str) -> Result<(), String> {
+    let choice = TemplateChoice {
+        server: server.to_owned(),
+        key: key.to_owned(),
+    };
+    let json = serde_json::to_vec_pretty(&choice).map_err(|error| error.to_string())?;
+    crate::server::write_private(&folder.join(TEMPLATE_FILE), &json)
+        .map_err(|error| format!("Couldn’t save the template you picked: {error}"))
+}
+
+/// The template to ask `server` for, or `None` to let it use the account's default: nothing was picked, or it was
+/// picked from another server's templates.
+pub fn template_for(folder: &Path, server: &str) -> Option<String> {
+    let choice: TemplateChoice =
+        serde_json::from_slice(&std::fs::read(folder.join(TEMPLATE_FILE)).ok()?).ok()?;
+    (choice.server == server).then_some(choice.key)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -169,6 +197,23 @@ mod tests {
             (text.chars().count(), times.as_str()),
             (NOTES_LENGTH, "[1]")
         );
+    }
+
+    #[test]
+    fn remembers_the_template_picked_for_the_server_it_came_from() {
+        let folder =
+            std::env::temp_dir().join(format!("goldcrest-template-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap_or_default();
+        assert_eq!(template_for(&folder, "https://a"), None);
+        assert!(save_template(&folder, "https://a", "standup").is_ok());
+        assert_eq!(
+            template_for(&folder, "https://a").as_deref(),
+            Some("standup")
+        );
+        assert_eq!(template_for(&folder, "https://b"), None);
+        assert!(save_template(&folder, "https://a", "").is_ok());
+        assert_eq!(template_for(&folder, "https://a").as_deref(), Some(""));
+        let _ = std::fs::remove_dir_all(&folder);
     }
 
     #[test]
