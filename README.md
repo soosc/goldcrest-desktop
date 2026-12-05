@@ -67,7 +67,7 @@ the next 24 hours or skip calendar matching for the next recording. Recording al
 the record button.
 
 Goldcrest saves the matched title and available attendee display names with the recording and includes them
-when uploading to your server. Calendar can label the microphone with your name. If exactly one other person
+when uploading to your server. Calendar can label the microphone with your name, marked “(you)”. If exactly one other person
 was invited, Goldcrest can label the shared call audio with that name and mark it “(invited)”.
 
 ## Connect to your server

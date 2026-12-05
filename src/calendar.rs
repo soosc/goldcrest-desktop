@@ -51,7 +51,8 @@ impl Details {
             return None;
         }
         match track {
-            "You" => local.name.clone(),
+            // Marked like the server's label, so the notes model and the reader know whose notes these are.
+            "You" => local.name.as_ref().map(|name| format!("{name} (you)")),
             "Others" if self.attendees.len() == 2 => self
                 .attendees
                 .iter()
@@ -252,7 +253,7 @@ mod tests {
     #[test]
     fn labels_remote_audio_only_for_one_named_guest() {
         let pair = event(10.0, &[Some("Alex")]).details;
-        assert_eq!(pair.speaker_label("You").as_deref(), Some("Priya"));
+        assert_eq!(pair.speaker_label("You").as_deref(), Some("Priya (you)"));
         assert_eq!(
             pair.speaker_label("Others").as_deref(),
             Some("Alex (invited)")
