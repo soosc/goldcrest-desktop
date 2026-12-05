@@ -326,7 +326,10 @@ define_class!(
         #[unsafe(method(showCalendar:))]
         fn show_calendar(&self, _sender: Option<&AnyObject>) {
             let ivars = self.ivars();
-            if ivars.calendar.has_access() {
+            // With Google Calendar on the server, the Mac's calendars are optional: ask for them once.
+            if ivars.calendar.has_access()
+                || (calendar::google_connected() && !ivars.calendar.can_ask())
+            {
                 self.choose_calendar_event();
             } else if ivars.calendar_permission.borrow().is_none() {
                 ivars.calendar_permission.replace(Some(ivars.calendar.request_access()));
@@ -407,7 +410,7 @@ impl Controller {
             Some(Ok(allowed)) => {
                 ivars.calendar_permission.replace(None);
                 self.refresh_controls();
-                if allowed && ivars.live.borrow().is_none() {
+                if (allowed || calendar::google_connected()) && ivars.live.borrow().is_none() {
                     self.choose_calendar_event();
                 } else if !allowed {
                     self.say("Allow Calendar access in System Settings → Privacy & Security.");
@@ -425,7 +428,7 @@ impl Controller {
     fn choose_calendar_event(&self) {
         let ivars = self.ivars();
         let now = NSDate::now().timeIntervalSince1970();
-        let mut events = ivars.calendar.events(now, now + 86_400.0);
+        let mut events = calendar::events(&ivars.calendar, now, now + 86_400.0);
         events.truncate(30);
         let mtm = self.mtm();
         let picker =
