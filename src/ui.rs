@@ -1,4 +1,4 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::Instant;
@@ -142,6 +142,8 @@ struct WindowState {
     calendar_selection: RefCell<calendar::Selection>,
     calendar_permission: RefCell<Option<Receiver<bool>>>,
     brief_request: RefCell<Option<BriefRequest>>,
+    /// Whether the page last showed the live transcript, so new lines follow only a reader who's already there.
+    showing_live: Cell<bool>,
     status: Retained<NSTextField>,
     table: Retained<NSTableView>,
     server_label: Retained<NSTextField>,
@@ -1014,20 +1016,33 @@ impl Controller {
             transcript_view(meeting, &state)
         };
         ivars.copy.setEnabled(copyable);
+        // The live transcript follows new lines when it has just opened or the reader is at the end, and otherwise
+        // leaves them reading where they scrolled to.
+        let was_live = ivars.showing_live.replace(live_transcript);
+        let follow = live_transcript && (!was_live || self.text_at_end());
         // Leave the text alone when it hasn't changed, so a refresh doesn't lose the reader's place.
         if ivars.text.string().to_string() != text.plain() {
             if let Some(storage) = unsafe { ivars.text.textStorage() } {
                 storage.setAttributedString(text.text());
             }
-            let position = if live_transcript {
-                text.text().length()
-            } else {
-                0
+            let position = match (live_transcript, follow) {
+                (true, true) => Some(text.text().length()),
+                (true, false) => None,
+                (false, _) => Some(0),
             };
-            let range = NSRange::new(position, 0);
-            ivars.text.setSelectedRange(range);
-            ivars.text.scrollRangeToVisible(range);
+            if let Some(position) = position {
+                let range = NSRange::new(position, 0);
+                ivars.text.setSelectedRange(range);
+                ivars.text.scrollRangeToVisible(range);
+            }
         }
+    }
+
+    /// Whether the reader is looking at the last lines of the page.
+    fn text_at_end(&self) -> bool {
+        let text = &self.ivars().text;
+        let visible = text.visibleRect();
+        visible.origin.y + visible.size.height >= text.frame().size.height - 24.0
     }
 
     fn live_transcript(&self, meeting: &Meeting) -> (Rich, bool) {
@@ -1649,6 +1664,7 @@ pub fn run() {
                 calendar_selection: RefCell::default(),
                 calendar_permission: RefCell::default(),
                 brief_request: RefCell::default(),
+                showing_live: Cell::default(),
                 status,
                 table,
                 server_label,
