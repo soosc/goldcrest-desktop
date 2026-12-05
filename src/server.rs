@@ -96,6 +96,8 @@ pub struct ActionItem {
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct Segment {
     pub speaker: String,
+    #[serde(default)]
+    pub speaker_label: Option<String>,
     pub starts_at_ms: u64,
     pub text: String,
 }
@@ -302,6 +304,14 @@ impl Connection {
         let mut form = Form::new()
             .text("started_at", &started_at)
             .text("draft_transcript", &draft);
+        let attendees;
+        if let Some(calendar) = &meeting.calendar {
+            attendees = serde_json::to_string(&calendar.attendees)
+                .map_err(|error| Failure::Rejected(error.to_string()))?;
+            form = form
+                .text("title", &calendar.title)
+                .text("calendar_attendees", &attendees);
+        }
         if let Some(segments) = &segments {
             form = form.text("transcript_segments", segments);
         }

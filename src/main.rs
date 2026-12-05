@@ -1,4 +1,5 @@
 mod audio;
+mod calendar;
 mod capture;
 mod managed;
 mod notepad;
@@ -77,6 +78,7 @@ pub struct Meeting {
     pub source: String,
     pub duration: Option<u64>,
     pub notes: Option<server::Notes>,
+    pub calendar: Option<calendar::Details>,
 }
 
 impl Meeting {
@@ -116,6 +118,7 @@ fn meetings() -> Vec<Meeting> {
                 source: source.to_owned(),
                 duration: duration(&folder),
                 notes: server::Notes::load(&folder),
+                calendar: calendar::Details::load(&folder),
                 folder,
             })
         })

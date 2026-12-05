@@ -59,6 +59,17 @@ Audio tracks, transcripts and your typed notes (`typed_notes.json`) are stored u
 
 The capture module selects Zoom by its macOS bundle identifier. The transcription module reads standard WAV files, so adding another capture source does not require changing Whisper integration.
 
+## Match recordings to Calendar
+
+Click **Calendar…** and grant access to use calendars already connected to your Mac. When you start recording,
+Goldcrest matches a single in-progress event with guests. You can also use **Calendar…** to select an event from
+the next 24 hours or skip calendar matching for the next recording. Recording always starts when you press
+the record button.
+
+Goldcrest saves the matched title and available attendee display names with the recording and includes them
+when uploading to your server. Calendar can label the microphone with your name, marked “(you)”. If exactly one other person
+was invited, Goldcrest can label the shared call audio with that name and mark it “(invited)”.
+
 ## Connect to your server
 
 Your self-hosted [goldcrest](https://github.com/soosc/goldcrest) server writes the notes. Click **Connect…** at the

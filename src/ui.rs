@@ -7,12 +7,12 @@ use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::{AnyObject, NSObjectProtocol, ProtocolObject, Sel};
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
-    NSApplication, NSApplicationActivationPolicy, NSApplicationDelegate,
-    NSApplicationTerminateReply, NSAutoresizingMaskOptions, NSBackingStoreType, NSBezelStyle,
-    NSBorderType, NSBox, NSBoxType, NSButton, NSColor, NSControlSize, NSControlTextEditingDelegate,
-    NSFont, NSFontWeightMedium, NSFontWeightSemibold, NSMenu, NSMenuItem, NSPasteboard,
-    NSPasteboardTypeString, NSPopUpButton, NSScrollView, NSSecureTextField,
-    NSSegmentSwitchTracking, NSSegmentedControl, NSTableCellView, NSTableColumn,
+    NSAlert, NSAlertFirstButtonReturn, NSApplication, NSApplicationActivationPolicy,
+    NSApplicationDelegate, NSApplicationTerminateReply, NSAutoresizingMaskOptions,
+    NSBackingStoreType, NSBezelStyle, NSBorderType, NSBox, NSBoxType, NSButton, NSColor,
+    NSControlSize, NSControlTextEditingDelegate, NSFont, NSFontWeightMedium, NSFontWeightSemibold,
+    NSMenu, NSMenuItem, NSPasteboard, NSPasteboardTypeString, NSPopUpButton, NSScrollView,
+    NSSecureTextField, NSSegmentSwitchTracking, NSSegmentedControl, NSTableCellView, NSTableColumn,
     NSTableColumnResizingOptions, NSTableView, NSTableViewColumnAutoresizingStyle,
     NSTableViewDataSource, NSTableViewDelegate, NSTableViewRowSizeStyle, NSTableViewStyle,
     NSTextAlignment, NSTextDelegate, NSTextField, NSTextView, NSTextViewDelegate, NSView,
@@ -29,8 +29,8 @@ use crate::notepad::{self, TypedNotes};
 use crate::rich::{self, Rich};
 use crate::server::{self, Command, Connection, Remote, Settings, Templates, Update};
 use crate::{
-    Meeting, RECORDED_FILE, capture, meetings, model_path, new_recording_folder, recordings_folder,
-    transcribe,
+    Meeting, RECORDED_FILE, calendar, capture, meetings, model_path, new_recording_folder,
+    recordings_folder, transcribe,
 };
 
 const ROW_HEIGHT: f64 = 46.0;
@@ -108,6 +108,10 @@ struct WindowState {
     divider: Retained<NSBox>,
     page: Retained<NSView>,
     record: Retained<NSButton>,
+    calendar_button: Retained<NSButton>,
+    calendar: calendar::Calendar,
+    calendar_selection: RefCell<calendar::Selection>,
+    calendar_permission: RefCell<Option<Receiver<bool>>>,
     status: Retained<NSTextField>,
     table: Retained<NSTableView>,
     server_label: Retained<NSTextField>,
@@ -271,6 +275,17 @@ define_class!(
         #[unsafe(method(showConnect:))]
         fn show_connect(&self, _sender: Option<&AnyObject>) { self.open_sheet(); }
 
+        #[unsafe(method(showCalendar:))]
+        fn show_calendar(&self, _sender: Option<&AnyObject>) {
+            let ivars = self.ivars();
+            if ivars.calendar.has_access() {
+                self.choose_calendar_event();
+            } else if ivars.calendar_permission.borrow().is_none() {
+                ivars.calendar_permission.replace(Some(ivars.calendar.request_access()));
+                self.refresh_controls();
+            }
+        }
+
         /// Signs in through the browser, or with a pasted token if there is one.
         #[unsafe(method(connect:))]
         fn connect(&self, _sender: Option<&AnyObject>) {
@@ -326,11 +341,99 @@ define_class!(
         fn tick(&self, _timer: &NSTimer) {
             self.poll_recording();
             self.poll_sync();
+            self.poll_calendar_permission();
         }
     }
 );
 
 impl Controller {
+    fn poll_calendar_permission(&self) {
+        let ivars = self.ivars();
+        let result = ivars
+            .calendar_permission
+            .borrow()
+            .as_ref()
+            .map(Receiver::try_recv);
+        match result {
+            Some(Ok(allowed)) => {
+                ivars.calendar_permission.replace(None);
+                self.refresh_controls();
+                if allowed && ivars.live.borrow().is_none() {
+                    self.choose_calendar_event();
+                } else if !allowed {
+                    self.say("Allow Calendar access in System Settings → Privacy & Security.");
+                }
+            }
+            Some(Err(mpsc::TryRecvError::Disconnected)) => {
+                ivars.calendar_permission.replace(None);
+                self.refresh_controls();
+                self.say("Calendar access couldn’t be checked. Try again.");
+            }
+            _ => {}
+        }
+    }
+
+    fn choose_calendar_event(&self) {
+        let ivars = self.ivars();
+        let now = NSDate::now().timeIntervalSince1970();
+        let mut events = ivars.calendar.events(now, now + 86_400.0);
+        events.truncate(30);
+        let mtm = self.mtm();
+        let picker =
+            NSPopUpButton::initWithFrame_pullsDown(mtm.alloc(), rect(0.0, 0.0, 460.0, 28.0), false);
+        picker.addItemWithTitle(&NSString::from_str(
+            "Automatically match an ongoing meeting",
+        ));
+        picker.addItemWithTitle(&NSString::from_str("Record without a calendar event"));
+        let mut event_labels = std::collections::HashSet::new();
+        events.retain(|event| {
+            let starts = NSDate::dateWithTimeIntervalSince1970(event.starts_at);
+            let label = format!(
+                "{} · {}",
+                ivars.row_dates.stringFromDate(&starts),
+                event.details.title
+            );
+            if event_labels.insert(label.clone()) {
+                picker.addItemWithTitle(&NSString::from_str(&label));
+                true
+            } else {
+                false
+            }
+        });
+        let alert = NSAlert::new(mtm);
+        alert.setMessageText(&NSString::from_str(
+            "Calendar event for your next recording",
+        ));
+        alert.setInformativeText(&NSString::from_str(
+            "Goldcrest saves the title and attendee names with a matched recording and sends them to your server when it uploads.",
+        ));
+        alert.setAccessoryView(Some(&picker));
+        alert.addButtonWithTitle(&NSString::from_str("Use Selection"));
+        alert.addButtonWithTitle(&NSString::from_str("Cancel"));
+        if alert.runModal() != NSAlertFirstButtonReturn {
+            return;
+        }
+        let (choice, status) = match picker.indexOfSelectedItem() {
+            0 => (
+                calendar::Selection::Automatic,
+                "Calendar matching is automatic.".into(),
+            ),
+            1 => (
+                calendar::Selection::None,
+                "The next recording will skip Calendar.".into(),
+            ),
+            index => {
+                let Some(event) = events.into_iter().nth(index.saturating_sub(2) as usize) else {
+                    return;
+                };
+                let status = format!("Next recording: {}", event.details.title);
+                (calendar::Selection::Event(event), status)
+            }
+        };
+        ivars.calendar_selection.replace(choice);
+        self.say(&status);
+    }
+
     fn open_sheet(&self) {
         let ivars = self.ivars();
         let sheet = &ivars.sheet;
@@ -380,6 +483,10 @@ impl Controller {
             return;
         }
         let model = model_path();
+        let ivars = self.ivars();
+        let calendar_selection = ivars.calendar_selection.take();
+        let calendar =
+            calendar_selection.details(&ivars.calendar, NSDate::now().timeIntervalSince1970());
         let (send_stop, stop) = mpsc::channel();
         let (send_event, results) = mpsc::channel();
         let controls = send_stop.clone();
@@ -393,6 +500,9 @@ impl Controller {
                         let capture = capture::system_audio()?;
                         let path = new_recording_folder(capture.app)?;
                         folder = Some(path.clone());
+                        if let Some(details) = &calendar {
+                            details.save(&path)?;
+                        }
                         let started = path.clone();
                         let captured =
                             capture::record(capture.filter, &path, stop, controls, || {
@@ -683,6 +793,9 @@ impl Controller {
             button.setEnabled(enabled);
             button.setBezelColor(Some(&color));
         }
+        ivars
+            .calendar_button
+            .setEnabled(stage.is_none() && ivars.calendar_permission.borrow().is_none());
         let (heading, body) = match stage {
             None => (
                 "Record a meeting".to_owned(),
@@ -824,6 +937,9 @@ impl Controller {
         let mut details = vec![ivars.title_dates.stringFromDate(&date).to_string()];
         details.extend(meeting.duration.map(length));
         details.push(status_text(&state).to_owned());
+        if let Some(calendar) = &meeting.calendar {
+            details.extend(calendar.names().map(str::to_owned));
+        }
         ivars
             .details
             .setStringValue(&NSString::from_str(&details.join("  ·  ")));
@@ -950,8 +1066,11 @@ impl Controller {
             {
                 remote.title.clone()
             }
-            _ if meeting.source == "Meeting" => "Meeting".into(),
-            _ => format!("{} meeting", meeting.source),
+            _ => match &meeting.calendar {
+                Some(calendar) => calendar.title.clone(),
+                None if meeting.source == "Meeting" => "Meeting".into(),
+                None => format!("{} meeting", meeting.source),
+            },
         }
     }
 
@@ -1153,10 +1272,17 @@ pub fn run() {
         mtm,
     );
     record.setControlSize(NSControlSize::Large);
+    let calendar_button = button(
+        &sidebar,
+        "Calendar…",
+        rect(14.0, height - 89.0, left - 28.0, 28.0),
+        top | wide,
+        mtm,
+    );
     let status = wrapping(
         &sidebar,
         "",
-        rect(18.0, height - 100.0, left - 36.0, 32.0),
+        rect(18.0, height - 132.0, left - 36.0, 40.0),
         12.0,
         top | wide,
         mtm,
@@ -1165,7 +1291,7 @@ pub fn run() {
     let heading = label(
         &sidebar,
         "Meetings",
-        rect(18.0, height - 124.0, left - 36.0, 16.0),
+        rect(18.0, height - 154.0, left - 36.0, 16.0),
         11.0,
         top | wide,
         mtm,
@@ -1175,7 +1301,7 @@ pub fn run() {
     })));
     heading.setTextColor(Some(&NSColor::secondaryLabelColor()));
 
-    let list = NSScrollView::initWithFrame(mtm.alloc(), rect(0.0, 46.0, left, height - 176.0));
+    let list = NSScrollView::initWithFrame(mtm.alloc(), rect(0.0, 46.0, left, height - 206.0));
     list.setAutoresizingMask(wide | tall);
     list.setHasVerticalScroller(true);
     list.setAutohidesScrollers(true);
@@ -1437,6 +1563,10 @@ pub fn run() {
                 divider,
                 page,
                 record,
+                calendar_button,
+                calendar: calendar::Calendar::new(),
+                calendar_selection: RefCell::default(),
+                calendar_permission: RefCell::default(),
                 status,
                 table,
                 server_label,
@@ -1484,6 +1614,7 @@ pub fn run() {
     let target: &AnyObject = &controller;
     for (control, action) in [
         (&*ivars.record, sel!(toggleRecording:)),
+        (&ivars.calendar_button, sel!(showCalendar:)),
         (&ivars.welcome_record, sel!(toggleRecording:)),
         (&ivars.welcome_connect, sel!(showConnect:)),
         (&ivars.server_button, sel!(showConnect:)),

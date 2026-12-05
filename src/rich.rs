@@ -186,7 +186,7 @@ pub fn server_transcript(segments: &[Segment]) -> Rich {
         rich.line(
             &format!(
                 "{}  ·  {}",
-                segment.speaker,
+                segment.speaker_label.as_deref().unwrap_or(&segment.speaker),
                 clock(segment.starts_at_ms / 1000)
             ),
             Look::Speaker,
