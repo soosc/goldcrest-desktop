@@ -1,6 +1,7 @@
 mod audio;
 mod capture;
 mod managed;
+mod notepad;
 mod rich;
 mod server;
 mod transcribe;
