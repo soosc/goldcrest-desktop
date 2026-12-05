@@ -49,7 +49,8 @@ soon as there's an advisory.
 
 1. Join a meeting in the Zoom desktop app and let participants know you plan to transcribe it.
 2. Click **Start Recording**. If the macOS sharing picker opens, select **Zoom Workplace**. Grant Microphone access when prompted. On macOS 15.0–15.1, grant **Screen & System Audio Recording** access in System Settings and reopen the app if ScreenCaptureKit asks for it.
-3. Type notes while it records, in any shorthand. Each line remembers when you started it, so your server knows which
+3. Type notes while it records, in any shorthand. If your server has templates, pick the one that fits the meeting,
+   such as a standup or a customer call, from the menu beside the notes. Each line remembers when you started it, so your server knows which
    part of the conversation it's about.
 4. Click **Stop Recording**. The transcript appears when local processing finishes. Use **Copy** or **Show in Finder** to retrieve it.
 

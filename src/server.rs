@@ -12,13 +12,15 @@ use serde::{Deserialize, Serialize};
 use ureq::unversioned::multipart::{Form, Part};
 
 use crate::audio::TrackKind;
-use crate::notepad::TypedNotes;
+use crate::notepad::{self, TypedNotes};
 use crate::transcribe::{self, TimedText};
 use crate::{Meeting, app_folder, meetings, model_path};
 
 const CONNECTION_FILE: &str = "connection.json";
 /// The server's settings from its last sync, so a recording that ends offline still knows whether to transcribe here.
 const SETTINGS_FILE: &str = "server_settings.json";
+/// The templates the account can use, from the last sync, for the picker beside the notepad.
+const TEMPLATES_FILE: &str = "templates.json";
 /// Saved in each meeting's folder once it has been uploaded.
 pub const NOTES_FILE: &str = "notes.json";
 /// The server's limit on the desktop app's draft transcript.
@@ -105,6 +107,40 @@ pub struct Settings {
     pub transcription_location: String,
     /// Whether to upload the audio. Always true when the server transcribes.
     pub desktop_uploads_audio: bool,
+}
+
+/// The templates the account can write notes with, from `GET /api/v1/templates`, and the one meetings use unless the
+/// person picks another.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Templates {
+    #[serde(default)]
+    pub default: Option<String>,
+    #[serde(default)]
+    pub templates: Vec<Template>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Template {
+    pub key: String,
+    pub name: String,
+}
+
+impl Templates {
+    pub fn load() -> Option<Self> {
+        serde_json::from_slice(&fs::read(app_folder()?.join(TEMPLATES_FILE)).ok()?).ok()
+    }
+
+    fn save(&self) {
+        if let (Some(folder), Ok(json)) = (app_folder(), serde_json::to_vec_pretty(self)) {
+            let _ = write_private(&folder.join(TEMPLATES_FILE), &json);
+        }
+    }
+
+    fn forget() {
+        if let Some(folder) = app_folder() {
+            let _ = fs::remove_file(folder.join(TEMPLATES_FILE));
+        }
+    }
 }
 
 impl Settings {
@@ -206,6 +242,7 @@ impl Connection {
             let _ = fs::remove_file(folder.join(CONNECTION_FILE));
         }
         Settings::forget();
+        Templates::forget();
     }
 
     pub fn host(&self) -> &str {
@@ -227,6 +264,15 @@ impl Connection {
         match self.authorize(request).call() {
             Ok(response) if response.status() == 404 => Ok(None),
             result => self.read::<Settings>(result).map(Some),
+        }
+    }
+
+    /// The account's templates. `None` from a server too old to have them.
+    pub fn templates(&self) -> Result<Option<Templates>, Failure> {
+        let request = agent().get(format!("{}/api/v1/templates", self.url));
+        match self.authorize(request).call() {
+            Ok(response) if response.status() == 404 => Ok(None),
+            result => self.read::<Templates>(result).map(Some),
         }
     }
 
@@ -258,6 +304,10 @@ impl Connection {
             .text("draft_transcript", &draft);
         if let Some(segments) = &segments {
             form = form.text("transcript_segments", segments);
+        }
+        let template = notepad::template_for(&meeting.folder, &self.url);
+        if let Some(template) = &template {
+            form = form.text("template", template);
         }
         let typed = TypedNotes::load(&meeting.folder).and_then(|notes| notes.for_upload());
         if let Some((notes, typed_at)) = &typed {
@@ -652,6 +702,12 @@ fn sync(updates: &Sender<Update>) -> Result<bool, ()> {
             return Err(());
         }
     };
+    // Templates only fill the picker, so failing to read them doesn't hold up uploads.
+    match connection.templates() {
+        Ok(Some(templates)) => templates.save(),
+        Ok(None) => Templates::forget(),
+        Err(_) => {}
+    }
     let mut busy = false;
     for meeting in meetings() {
         if !meeting.finished() {
@@ -826,6 +882,25 @@ mod tests {
                 .ok()
                 .unwrap();
         assert_eq!(approved.api_token.as_deref(), Some("goldcrest_x"));
+    }
+
+    #[test]
+    fn reads_the_servers_templates() {
+        let templates: Templates = serde_json::from_str(
+            r#"{"default":"standup","templates":[{"key":"standup","name":"Standup","kind":"built_in",
+            "sections":[{"heading":"Done","guidance":null}]},{"key":"12","name":"Retro","kind":"personal","sections":[]}]}"#,
+        )
+        .ok()
+        .unwrap();
+        assert_eq!(templates.default.as_deref(), Some("standup"));
+        assert_eq!(
+            templates
+                .templates
+                .iter()
+                .map(|t| t.name.as_str())
+                .collect::<Vec<_>>(),
+            ["Standup", "Retro"]
+        );
     }
 
     #[test]
