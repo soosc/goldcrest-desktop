@@ -24,6 +24,8 @@
     <string>15.0</string>
     <key>NSHighResolutionCapable</key>
     <true/>
+    <key>NSCalendarsFullAccessUsageDescription</key>
+    <string>Goldcrest reads Calendar to match your recordings with meeting titles and attendees.</string>
     <key>NSMicrophoneUsageDescription</key>
     <string>Goldcrest captures your voice while you transcribe a Zoom call.</string>
     <key>NSAudioCaptureUsageDescription</key>

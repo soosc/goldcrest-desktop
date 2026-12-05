@@ -31,7 +31,7 @@ pub fn meeting(model: &Path, folder: &Path, remote_audio: &'static str) -> Resul
     segments.sort_by_key(|segment| segment.time);
     let timed = serde_json::to_vec(&timed(&segments)).map_err(|error| error.to_string())?;
     save(folder, SEGMENTS_FILE, &timed)?;
-    let transcript = render(&segments);
+    let transcript = render(&segments, crate::calendar::Details::load(folder).as_ref());
     save(folder, "transcript.txt", transcript.as_bytes())?;
     Ok(transcript)
 }
@@ -51,7 +51,7 @@ fn save(folder: &Path, name: &str, contents: &[u8]) -> Result<(), String> {
 pub fn file(model: &Path, path: &Path) -> Result<String, String> {
     let mut segments = wav(&load(model)?, path, "Audio")?;
     segments.sort_by_key(|segment| segment.time);
-    Ok(render(&segments))
+    Ok(render(&segments, None))
 }
 
 fn load(model: &Path) -> Result<WhisperContext, String> {
@@ -141,17 +141,24 @@ fn timed(segments: &[Segment]) -> Vec<TimedText> {
         .collect()
 }
 
-fn render(segments: &[Segment]) -> String {
+fn render(segments: &[Segment], calendar: Option<&crate::calendar::Details>) -> String {
     let mut output = String::new();
+    let local = calendar.and_then(|details| details.speaker_label("You"));
+    let guest = calendar.and_then(|details| details.speaker_label("Others"));
     for segment in segments {
         let seconds = segment.time / 100;
+        let speaker = match segment.source {
+            "You" => local.as_deref().unwrap_or(segment.source),
+            "Others" => guest.as_deref().unwrap_or(segment.source),
+            _ => segment.source,
+        };
         let _ = writeln!(
             output,
             "[{:02}:{:02}:{:02}] {}\n{}\n",
             seconds / 3600,
             (seconds / 60) % 60,
             seconds % 60,
-            segment.source,
+            speaker,
             segment.text
         );
     }
@@ -179,7 +186,7 @@ mod tests {
                 text: "Agreed.".into(),
             }]
         );
-        assert_eq!(render(&segments), "[00:01:01] Others\nAgreed.\n\n");
+        assert_eq!(render(&segments, None), "[00:01:01] Others\nAgreed.\n\n");
     }
 
     #[test]
