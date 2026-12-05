@@ -12,12 +12,18 @@ use objc2_foundation::{
     NSArray, NSAttributedString, NSDictionary, NSMutableAttributedString, NSRange, NSString, NSURL,
 };
 
-use crate::server::{Remote, Segment};
+use crate::server::{NoteBlock, Remote, Segment};
 
 #[derive(Clone, Copy)]
 enum Look {
     Heading,
+    /// A heading inside the notes, in the person's words or added by the server.
+    Subheading {
+        added: bool,
+    },
     Body,
+    /// Words the server added to the person's notes, which read lighter than their own.
+    Added,
     Muted,
     Mark,
     Speaker,
@@ -28,6 +34,8 @@ enum Layout {
     Plain,
     Heading,
     Item,
+    /// A point in the notes, nested this many levels under the one above.
+    Point(u8),
     Speaker,
 }
 
@@ -66,6 +74,32 @@ impl Rich {
 
     fn heading(&mut self, text: &str) -> &mut Self {
         self.line(text, Look::Heading, Layout::Heading)
+    }
+
+    fn note_block(&mut self, block: &NoteBlock) -> &mut Self {
+        let added = !block.from_notes;
+        let look = if added { Look::Added } else { Look::Body };
+        match block.style.as_str() {
+            "heading" => self.line(&block.text, Look::Subheading { added }, Layout::Heading),
+            "paragraph" => self.line(&block.text, look, Layout::Plain),
+            _ => {
+                let layout = Layout::Point(block.depth.min(2));
+                self.run("•\t", Look::Mark, layout)
+                    .line(&block.text, look, layout)
+            }
+        }
+    }
+
+    /// What the person typed during the meeting, as they typed it.
+    pub fn typed_notes(&mut self, text: &str) -> &mut Self {
+        if text.trim().is_empty() {
+            return self;
+        }
+        self.heading("Your notes");
+        for line in text.lines().filter(|line| !line.trim().is_empty()) {
+            self.line(line.trim_end(), Look::Body, Layout::Item);
+        }
+        self
     }
 
     fn bullet(&mut self, text: &str) -> &mut Self {
@@ -152,6 +186,14 @@ pub fn brief(
 
 pub fn notes(remote: &Remote) -> Rich {
     let mut rich = Rich::new();
+    if !remote.enhanced_notes.is_empty() {
+        rich.heading("Notes");
+        for block in &remote.enhanced_notes {
+            rich.note_block(block);
+        }
+    } else if let Some(typed) = remote.notes.as_deref() {
+        rich.typed_notes(typed);
+    }
     if let Some(summary) = remote
         .summary
         .as_deref()
@@ -294,13 +336,42 @@ fn seconds(time: &str) -> Option<u64> {
     })
 }
 
+/// Lines a bullet up `depth` levels in, with its text after a tab and wrapped lines under the text.
+fn indent(paragraph: &NSMutableParagraphStyle, depth: u8) {
+    let start = ITEM_INDENT * f64::from(depth);
+    let tab = unsafe {
+        NSTextTab::initWithTextAlignment_location_options(
+            NSTextTab::alloc(),
+            NSTextAlignment::Left,
+            start + ITEM_INDENT,
+            &NSDictionary::new(),
+        )
+    };
+    paragraph.setTabStops(Some(&NSArray::from_retained_slice(&[tab])));
+    paragraph.setFirstLineHeadIndent(start);
+    paragraph.setHeadIndent(start + ITEM_INDENT);
+    paragraph.setParagraphSpacing(6.0);
+}
+
 fn attributes(look: Look, layout: Layout) -> Retained<NSDictionary<NSString, AnyObject>> {
     let (font, color) = match look {
         Look::Heading => (
             NSFont::systemFontOfSize_weight(15.0, unsafe { NSFontWeightSemibold }),
             NSColor::labelColor(),
         ),
+        Look::Subheading { added } => (
+            NSFont::systemFontOfSize_weight(14.0, unsafe { NSFontWeightSemibold }),
+            if added {
+                NSColor::secondaryLabelColor()
+            } else {
+                NSColor::labelColor()
+            },
+        ),
         Look::Body => (NSFont::systemFontOfSize(14.0), NSColor::labelColor()),
+        Look::Added => (
+            NSFont::systemFontOfSize(14.0),
+            NSColor::secondaryLabelColor(),
+        ),
         Look::Muted => (
             NSFont::systemFontOfSize(13.0),
             NSColor::secondaryLabelColor(),
@@ -322,19 +393,8 @@ fn attributes(look: Look, layout: Layout) -> Retained<NSDictionary<NSString, Any
             paragraph.setParagraphSpacingBefore(14.0);
             paragraph.setParagraphSpacing(6.0);
         }
-        Layout::Item => {
-            let tab = unsafe {
-                NSTextTab::initWithTextAlignment_location_options(
-                    NSTextTab::alloc(),
-                    NSTextAlignment::Left,
-                    ITEM_INDENT,
-                    &NSDictionary::new(),
-                )
-            };
-            paragraph.setTabStops(Some(&NSArray::from_retained_slice(&[tab])));
-            paragraph.setHeadIndent(ITEM_INDENT);
-            paragraph.setParagraphSpacing(6.0);
-        }
+        Layout::Item => indent(&paragraph, 0),
+        Layout::Point(depth) => indent(&paragraph, depth),
         Layout::Speaker => {
             paragraph.setParagraphSpacingBefore(6.0);
             paragraph.setParagraphSpacing(2.0);
@@ -356,6 +416,31 @@ fn attributes(look: Look, layout: Layout) -> Retained<NSDictionary<NSString, Any
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn remote(json: &str) -> Remote {
+        serde_json::from_str(json).ok().unwrap()
+    }
+
+    #[test]
+    fn puts_the_notes_written_around_typed_ones_first() {
+        let remote = remote(
+            r#"{"id":1,"title":"Pricing","status":"ready","summary":"Short.","notes":"pricing",
+            "enhanced_notes":[{"style":"heading","text":"Pricing","from_notes":true},
+            {"style":"point","depth":1,"text":"Too high for SMB","from_notes":false},
+            {"style":"paragraph","text":"Nothing on Q3.","from_notes":false}]}"#,
+        );
+        assert_eq!(
+            notes(&remote).plain(),
+            "Notes\nPricing\n•\tToo high for SMB\nNothing on Q3.\nSummary\nShort.\n"
+        );
+    }
+
+    #[test]
+    fn shows_typed_notes_as_they_were_when_the_server_wrote_nothing_around_them() {
+        let remote =
+            remote(r#"{"id":1,"title":"Pricing","status":"ready","notes":"pricing\n\nq3"}"#);
+        assert_eq!(notes(&remote).plain(), "Your notes\npricing\nq3\n");
+    }
 
     #[test]
     fn formats_clock_times() {

@@ -16,9 +16,9 @@ use objc2_app_kit::{
     NSSecureTextField, NSSegmentSwitchTracking, NSSegmentedControl, NSTableCellView, NSTableColumn,
     NSTableColumnResizingOptions, NSTableView, NSTableViewColumnAutoresizingStyle,
     NSTableViewDataSource, NSTableViewDelegate, NSTableViewRowSizeStyle, NSTableViewStyle,
-    NSTextAlignment, NSTextField, NSTextView, NSView, NSVisualEffectBlendingMode,
-    NSVisualEffectMaterial, NSVisualEffectState, NSVisualEffectView, NSWindow, NSWindowDelegate,
-    NSWindowStyleMask, NSWorkspace,
+    NSTextAlignment, NSTextDelegate, NSTextField, NSTextView, NSTextViewDelegate, NSView,
+    NSVisualEffectBlendingMode, NSVisualEffectMaterial, NSVisualEffectState, NSVisualEffectView,
+    NSWindow, NSWindowDelegate, NSWindowStyleMask, NSWorkspace,
 };
 use objc2_foundation::{
     NSArray, NSDate, NSDateFormatter, NSDateFormatterStyle, NSIndexSet, NSInteger, NSNotification,
@@ -26,8 +26,9 @@ use objc2_foundation::{
 };
 
 use crate::managed::{self, ManagedServer};
+use crate::notepad::{self, TypedNotes};
 use crate::rich::{self, Rich};
-use crate::server::{self, Command, Connection, Remote, Settings, Update};
+use crate::server::{self, Command, Connection, Remote, Settings, Templates, Update};
 use crate::{
     Meeting, RECORDED_FILE, calendar, capture, meetings, model_path, new_recording_folder, preview,
     recordings_folder, transcribe,
@@ -35,7 +36,10 @@ use crate::{
 
 const ROW_HEIGHT: f64 = 46.0;
 const NOTES_TAB: NSInteger = 0;
-const TRANSCRIPT_TAB: NSInteger = 1;
+/// The notepad's title and hint take this much of the top of its page.
+const NOTEPAD_TOP: f64 = 98.0;
+/// The live transcript's pane under the notepad.
+const LIVE_PANE_HEIGHT: f64 = 220.0;
 const LIVE_TRANSCRIPT_PREFERENCE: &str = "LiveTranscript";
 /// The title the server gives a meeting until its notes are written.
 const UNTITLED: &str = "Untitled meeting";
@@ -64,6 +68,8 @@ enum Stage {
 struct Live {
     folder: Option<PathBuf>,
     stage: Stage,
+    /// When the audio started, which the typed notes' times count from.
+    started: Option<Instant>,
     preview: Option<LivePreview>,
 }
 
@@ -153,6 +159,20 @@ struct WindowState {
     welcome_text: Retained<NSTextField>,
     welcome_record: Retained<NSButton>,
     welcome_connect: Retained<NSButton>,
+    /// Where the person types notes while a meeting records.
+    notepad: Retained<NSView>,
+    notepad_title: Retained<NSTextField>,
+    notepad_hint: Retained<NSTextField>,
+    notepad_text: Retained<NSTextView>,
+    live_label: Retained<NSTextField>,
+    live_text: Retained<NSTextView>,
+    typed: RefCell<TypedNotes>,
+    template_label: Retained<NSTextField>,
+    template_picker: Retained<NSPopUpButton>,
+    /// The key of each item in the template picker, in order; empty for no template.
+    template_keys: RefCell<Vec<String>>,
+    /// The template picked for the meeting being recorded, if the person changed it.
+    picked_template: RefCell<Option<String>>,
     detail: Retained<NSView>,
     title: Retained<NSTextField>,
     details: Retained<NSTextField>,
@@ -206,6 +226,13 @@ define_class!(
     }
 
     unsafe impl NSControlTextEditingDelegate for Controller {}
+
+    unsafe impl NSTextDelegate for Controller {
+        #[unsafe(method(textDidChange:))]
+        fn text_changed(&self, _notification: &NSNotification) { self.notes_changed(); }
+    }
+
+    unsafe impl NSTextViewDelegate for Controller {}
 
     unsafe impl NSTableViewDataSource for Controller {
         #[unsafe(method(numberOfRowsInTableView:))]
@@ -271,6 +298,15 @@ define_class!(
                 let _ = self.ivars().sync.send(Command::Retry(folder));
                 self.say("Trying again…");
             }
+        }
+
+        #[unsafe(method(chooseTemplate:))]
+        fn choose_template(&self, _sender: Option<&AnyObject>) {
+            let ivars = self.ivars();
+            let index = usize::try_from(ivars.template_picker.indexOfSelectedItem()).ok();
+            let key = index.and_then(|index| ivars.template_keys.borrow().get(index).cloned());
+            ivars.picked_template.replace(key);
+            self.save_template();
         }
 
         #[unsafe(method(switchTab:))]
@@ -689,11 +725,85 @@ impl Controller {
         self.ivars().live.replace(Some(Live {
             folder: None,
             stage: Stage::Starting,
+            started: None,
             preview: live_preview.then(LivePreview::default),
         }));
+        self.ivars().typed.replace(TypedNotes::default());
+        self.ivars().picked_template.replace(None);
+        self.fill_template_picker();
+        self.ivars().notepad_text.setString(&NSString::from_str(""));
         self.say("");
         self.refresh_controls();
         self.reload(Selection::Nothing);
+        self.ivars()
+            .window
+            .makeFirstResponder(Some(&self.ivars().notepad_text));
+    }
+
+    /// Lists the account's templates beside the notepad, with its default picked. Hidden without a server that has
+    /// templates.
+    fn fill_template_picker(&self) {
+        let ivars = self.ivars();
+        let templates = Templates::load().filter(|templates| {
+            ivars.connection.borrow().is_some() && !templates.templates.is_empty()
+        });
+        ivars.template_picker.setHidden(templates.is_none());
+        ivars.template_label.setHidden(templates.is_none());
+        let (Some(templates), Some(menu)) = (templates, ivars.template_picker.menu()) else {
+            ivars.template_keys.replace(Vec::new());
+            return;
+        };
+        menu.removeAllItems();
+        menu.setAutoenablesItems(false);
+        let mut keys = vec![String::new()];
+        menu.addItem(&picker_item("No template", self.mtm()));
+        for template in &templates.templates {
+            menu.addItem(&picker_item(&template.name, self.mtm()));
+            keys.push(template.key.clone());
+        }
+        let selected = templates
+            .default
+            .and_then(|default| keys.iter().position(|key| *key == default))
+            .unwrap_or(0);
+        ivars
+            .template_picker
+            .selectItemAtIndex(selected as NSInteger);
+        ivars.template_keys.replace(keys);
+    }
+
+    /// Saves the picked template in the meeting's folder once it has one, for the upload.
+    fn save_template(&self) {
+        let ivars = self.ivars();
+        let picked = ivars.picked_template.borrow();
+        let live = ivars.live.borrow();
+        let connection = ivars.connection.borrow();
+        if let (Some(key), Some(folder), Some(connection)) = (
+            picked.as_deref(),
+            live.as_ref().and_then(|live| live.folder.as_deref()),
+            connection.as_ref(),
+        ) && let Err(error) = notepad::save_template(folder, &connection.url, key)
+        {
+            self.say(&error);
+        }
+    }
+
+    /// Keeps the typed notes and when each line was typed, and saves them in the meeting's folder once it has one.
+    fn notes_changed(&self) {
+        let ivars = self.ivars();
+        let live = ivars.live.borrow();
+        let Some(live) = live.as_ref() else {
+            return;
+        };
+        let now_ms = live.started.map_or(0, |started| {
+            u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
+        });
+        let mut typed = ivars.typed.borrow_mut();
+        typed.update(&ivars.notepad_text.string().to_string(), now_ms);
+        if let Some(folder) = &live.folder
+            && let Err(error) = typed.save(folder)
+        {
+            self.say(&error);
+        }
     }
 
     fn poll_recording(&self) {
@@ -703,13 +813,22 @@ impl Controller {
         };
         match event {
             Some(Ok(Event::Started(folder))) => {
+                let started = Instant::now();
+                // Notes typed while the recording was starting count from its start.
+                let typed = self.ivars().typed.borrow();
+                if !typed.is_blank()
+                    && let Err(error) = typed.save(&folder)
+                {
+                    self.say(&error);
+                }
+                drop(typed);
+                // Updated in place, so the live preview set up when recording began carries on.
                 if let Some(live) = self.ivars().live.borrow_mut().as_mut() {
                     live.folder = Some(folder.clone());
-                    live.stage = Stage::Recording(Instant::now());
-                    if live.preview.is_some() {
-                        self.ivars().tabs.setSelectedSegment(TRANSCRIPT_TAB);
-                    }
+                    live.stage = Stage::Recording(started);
+                    live.started = Some(started);
                 }
+                self.save_template();
                 self.refresh_controls();
                 self.reload(Selection::Folder(folder));
             }
@@ -723,7 +842,7 @@ impl Controller {
                 {
                     preview.update(result);
                 }
-                self.show_selected();
+                self.show_live_pane();
             }
             Some(Ok(Event::Transcribing)) => {
                 self.set_stage(Stage::Transcribing);
@@ -910,6 +1029,21 @@ impl Controller {
         ivars
             .welcome_connect
             .setHidden(stage.is_some() || ivars.connection.borrow().is_some());
+        let hint = match stage {
+            None | Some(Stage::Starting) => body,
+            Some(Stage::Recording(_)) => {
+                "Type notes as the meeting goes, in any shorthand. Your server writes them up with the \
+                 transcript, under what you typed."
+            }
+            Some(Stage::Stopping) => "Saving the recording. You can keep typing.",
+            Some(Stage::Transcribing) => {
+                "Transcribing on this Mac. You can keep typing until it’s done."
+            }
+        };
+        ivars
+            .notepad_title
+            .setStringValue(&NSString::from_str(&heading));
+        ivars.notepad_hint.setStringValue(&NSString::from_str(hint));
     }
 
     fn refresh_footer(&self) {
@@ -979,8 +1113,18 @@ impl Controller {
 
     fn show_selected(&self) {
         let ivars = self.ivars();
-        let welcome = self.selected(|_| ()).is_none();
-        ivars.welcome.setHidden(!welcome);
+        let selected = self.selected(|meeting| meeting.folder.clone());
+        let live = ivars.live.borrow().as_ref().map(|live| live.folder.clone());
+        let recording = live.is_some();
+        let welcome = match (&selected, live) {
+            (None, _) => true,
+            (Some(folder), Some(live)) => live.as_ref() == Some(folder),
+            (Some(_), None) => false,
+        };
+        // While a meeting records, its page is the notepad.
+        ivars.welcome.setHidden(!welcome || recording);
+        ivars.notepad.setHidden(!(welcome && recording));
+        self.show_live_pane();
         ivars.detail.setHidden(welcome);
         if !welcome {
             self.selected(|meeting| self.show_meeting(meeting));
@@ -1006,80 +1150,83 @@ impl Controller {
         ivars
             .retry
             .setHidden(!matches!(state, State::Problem(_) | State::Failed(..)));
-        let live_transcript =
-            matches!(state, State::Live(_)) && ivars.tabs.selectedSegment() == TRANSCRIPT_TAB;
-        let (text, copyable) = if live_transcript {
-            self.live_transcript(meeting)
-        } else if ivars.tabs.selectedSegment() == NOTES_TAB {
-            self.notes_view(&state)
+        let (text, copyable) = if ivars.tabs.selectedSegment() == NOTES_TAB {
+            self.notes_view(meeting, &state)
         } else {
             transcript_view(meeting, &state)
         };
         ivars.copy.setEnabled(copyable);
-        // The live transcript follows new lines when it has just opened or the reader is at the end, and otherwise
-        // leaves them reading where they scrolled to.
-        let was_live = ivars.showing_live.replace(live_transcript);
-        let follow = live_transcript && (!was_live || self.text_at_end());
         // Leave the text alone when it hasn't changed, so a refresh doesn't lose the reader's place.
         if ivars.text.string().to_string() != text.plain() {
             if let Some(storage) = unsafe { ivars.text.textStorage() } {
                 storage.setAttributedString(text.text());
             }
-            let position = match (live_transcript, follow) {
-                (true, true) => Some(text.text().length()),
-                (true, false) => None,
-                (false, _) => Some(0),
-            };
-            if let Some(position) = position {
-                let range = NSRange::new(position, 0);
-                ivars.text.setSelectedRange(range);
-                ivars.text.scrollRangeToVisible(range);
+            ivars.text.setSelectedRange(NSRange::new(0, 0));
+            ivars.text.scrollRangeToVisible(NSRange::new(0, 0));
+        }
+    }
+
+    /// Shows the live transcript under the notepad while a recording that asked for one is going, and gives the
+    /// notepad the whole page otherwise.
+    fn show_live_pane(&self) {
+        let ivars = self.ivars();
+        let content = {
+            let live = ivars.live.borrow();
+            live.as_ref().and_then(|live| {
+                let preview = live.preview.as_ref()?;
+                let calendar = live.folder.as_deref().and_then(calendar::Details::load);
+                Some(live_transcript(preview, calendar.as_ref()))
+            })
+        };
+        let shown = content.is_some();
+        let pane = if shown { LIVE_PANE_HEIGHT } else { 0.0 };
+        let bounds = ivars.notepad.bounds();
+        if let Some(scroll) = ivars.notepad_text.enclosingScrollView() {
+            scroll.setFrame(rect(
+                16.0,
+                pane,
+                bounds.size.width - 16.0,
+                bounds.size.height - NOTEPAD_TOP - pane,
+            ));
+        }
+        ivars.live_label.setHidden(!shown);
+        if let Some(scroll) = ivars.live_text.enclosingScrollView() {
+            scroll.setHidden(!shown);
+        }
+        // The live transcript follows new lines when it has just appeared or the reader is at the end, and otherwise
+        // leaves them reading where they scrolled to.
+        let was_shown = ivars.showing_live.replace(shown);
+        let Some(text) = content else {
+            return;
+        };
+        let follow = !was_shown || text_at_end(&ivars.live_text);
+        if ivars.live_text.string().to_string() != text.plain() {
+            if let Some(storage) = unsafe { ivars.live_text.textStorage() } {
+                storage.setAttributedString(text.text());
+            }
+            if follow {
+                let end = NSRange::new(text.text().length(), 0);
+                ivars.live_text.scrollRangeToVisible(end);
             }
         }
     }
 
-    /// Whether the reader is looking at the last lines of the page.
-    fn text_at_end(&self) -> bool {
-        let text = &self.ivars().text;
-        let visible = text.visibleRect();
-        visible.origin.y + visible.size.height >= text.frame().size.height - 24.0
-    }
-
-    fn live_transcript(&self, meeting: &Meeting) -> (Rich, bool) {
-        let live = self.ivars().live.borrow();
-        if let Some(preview) = live.as_ref().and_then(|live| live.preview.as_ref()) {
-            if let Some(error) = &preview.error {
-                return (
-                    rich::message(&[
-                        "Live transcription stopped. The recording will continue.",
-                        error,
-                    ]),
-                    false,
-                );
-            }
-            if !preview.segments.is_empty() {
-                return (
-                    rich::live_transcript(&preview.segments, meeting.calendar.as_ref()),
-                    true,
-                );
-            }
-            return (
-                rich::message(&["Listening for speech. The transcript updates every few seconds."]),
-                false,
-            );
-        }
-        (
-            rich::message(&["The transcript will appear after this recording is processed."]),
-            false,
-        )
-    }
-
-    fn notes_view(&self, state: &State) -> (Rich, bool) {
+    fn notes_view(&self, meeting: &Meeting, state: &State) -> (Rich, bool) {
         let connection = self.ivars().connection.borrow();
         let host = connection.as_ref().map_or("your server", Connection::host);
         let problem = self.ivars().problem.borrow();
-        let text = match state {
-            State::Ready(remote) => return (rich::notes(remote), true),
+        // A server too old to send back the typed notes, or one that hasn't written them up yet, shows them as typed.
+        let typed = TypedNotes::load(&meeting.folder).filter(|typed| !typed.is_blank());
+        let mut text = match state {
+            State::Ready(remote) => {
+                let mut notes = rich::notes(remote);
+                if remote.notes.is_none()
+                    && let Some(typed) = &typed
+                {
+                    notes.typed_notes(&typed.text);
+                }
+                return (notes, true);
+            }
             State::Live(_) => rich::message(&["This meeting is still being recorded."]),
             State::NotTranscribed => rich::message(&[
                 "This recording wasn’t transcribed, so there’s nothing to write notes from.",
@@ -1130,6 +1277,9 @@ impl Controller {
                 rich::message(&paragraphs)
             }
         };
+        if let Some(typed) = &typed {
+            text.typed_notes(&typed.text);
+        }
         (text, false)
     }
 
@@ -1252,6 +1402,25 @@ impl Controller {
         objc2_app_kit::NSBeep();
         false
     }
+}
+
+/// Whether the reader is looking at the last lines of a text view.
+fn text_at_end(text: &NSTextView) -> bool {
+    let visible = text.visibleRect();
+    visible.origin.y + visible.size.height >= text.frame().size.height - 24.0
+}
+
+fn live_transcript(preview: &LivePreview, calendar: Option<&calendar::Details>) -> Rich {
+    if let Some(error) = &preview.error {
+        return rich::message(&[
+            "Live transcription stopped. The recording will continue.",
+            error,
+        ]);
+    }
+    if preview.segments.is_empty() {
+        return rich::message(&["Listening for speech. The transcript updates every few seconds."]);
+    }
+    rich::live_transcript(&preview.segments, calendar)
 }
 
 fn calendar_event_at(
@@ -1535,6 +1704,80 @@ pub fn run() {
     welcome_connect.setBordered(false);
     welcome_connect.setContentTintColor(Some(&NSColor::linkColor()));
 
+    let notepad = NSView::initWithFrame(mtm.alloc(), rect(0.0, 0.0, page_width, height));
+    notepad.setAutoresizingMask(wide | tall);
+    notepad.setHidden(true);
+    page.addSubview(&notepad);
+    let notepad_title = label(
+        &notepad,
+        "",
+        rect(32.0, height - 60.0, page_width - 360.0, 30.0),
+        22.0,
+        top | wide,
+        mtm,
+    );
+    notepad_title.setFont(Some(&NSFont::systemFontOfSize_weight(22.0, unsafe {
+        NSFontWeightSemibold
+    })));
+    let notepad_hint = label(
+        &notepad,
+        "",
+        rect(32.0, height - 84.0, page_width - 64.0, 18.0),
+        12.0,
+        top | wide,
+        mtm,
+    );
+    notepad_hint.setTextColor(Some(&NSColor::secondaryLabelColor()));
+    let template_label = label(
+        &notepad,
+        "Template",
+        rect(page_width - 320.0, height - 53.0, 64.0, 18.0),
+        12.0,
+        top | right,
+        mtm,
+    );
+    template_label.setTextColor(Some(&NSColor::secondaryLabelColor()));
+    template_label.setAlignment(NSTextAlignment::Right);
+    let template_picker = NSPopUpButton::initWithFrame_pullsDown(
+        mtm.alloc(),
+        rect(page_width - 250.0, height - 58.0, 220.0, 26.0),
+        false,
+    );
+    template_picker.setAutoresizingMask(top | right);
+    template_picker.setHidden(true);
+    template_label.setHidden(true);
+    notepad.addSubview(&template_picker);
+    let notepad_text = text_view(
+        &notepad,
+        rect(16.0, 0.0, page_width - 16.0, height - NOTEPAD_TOP),
+        mtm,
+    );
+    notepad_text.setEditable(true);
+    notepad_text.setRichText(false);
+    notepad_text.setAllowsUndo(true);
+    notepad_text.setFont(Some(&NSFont::systemFontOfSize(15.0)));
+    // The live transcript's pane, under the notepad while a recording with a live transcript goes. It keeps its height
+    // as the window grows, and the notepad takes the rest.
+    let live_label = label(
+        &notepad,
+        "Live transcript",
+        rect(32.0, LIVE_PANE_HEIGHT - 22.0, page_width - 64.0, 16.0),
+        11.0,
+        bottom | wide,
+        mtm,
+    );
+    live_label.setTextColor(Some(&NSColor::secondaryLabelColor()));
+    live_label.setHidden(true);
+    let live_text = text_view(
+        &notepad,
+        rect(16.0, 0.0, page_width - 16.0, LIVE_PANE_HEIGHT - 26.0),
+        mtm,
+    );
+    if let Some(scroll) = live_text.enclosingScrollView() {
+        scroll.setAutoresizingMask(bottom | wide);
+        scroll.setHidden(true);
+    }
+
     let detail = NSView::initWithFrame(mtm.alloc(), rect(0.0, 0.0, page_width, height));
     detail.setAutoresizingMask(wide | tall);
     page.addSubview(&detail);
@@ -1596,33 +1839,11 @@ pub fn run() {
     tabs.setSelectedSegment(NOTES_TAB);
     detail.addSubview(&tabs);
 
-    let scroll = NSScrollView::initWithFrame(
-        mtm.alloc(),
+    let text = text_view(
+        &detail,
         rect(16.0, 0.0, page_width - 16.0, height - 134.0),
+        mtm,
     );
-    scroll.setAutoresizingMask(wide | tall);
-    scroll.setHasVerticalScroller(true);
-    scroll.setAutohidesScrollers(true);
-    scroll.setBorderType(NSBorderType::NoBorder);
-    scroll.setDrawsBackground(false);
-    let text = NSTextView::initWithFrame(
-        mtm.alloc(),
-        NSRect::new(NSPoint::ZERO, scroll.contentSize()),
-    );
-    text.setEditable(false);
-    text.setSelectable(true);
-    text.setDrawsBackground(false);
-    text.setTextContainerInset(NSSize::new(14.0, 12.0));
-    text.setMinSize(NSSize::new(0.0, 0.0));
-    text.setMaxSize(NSSize::new(f64::MAX, f64::MAX));
-    text.setVerticallyResizable(true);
-    text.setHorizontallyResizable(false);
-    text.setAutoresizingMask(wide);
-    if let Some(container) = unsafe { text.textContainer() } {
-        container.setWidthTracksTextView(true);
-    }
-    scroll.setDocumentView(Some(&text));
-    detail.addSubview(&scroll);
 
     let sheet = connect_sheet(mtm);
 
@@ -1674,6 +1895,17 @@ pub fn run() {
                 welcome_text,
                 welcome_record,
                 welcome_connect,
+                notepad,
+                notepad_title,
+                notepad_hint,
+                notepad_text,
+                live_label,
+                live_text,
+                typed: RefCell::new(TypedNotes::default()),
+                template_label,
+                template_picker,
+                template_keys: RefCell::new(Vec::new()),
+                picked_template: RefCell::new(None),
                 detail,
                 title,
                 details,
@@ -1711,6 +1943,7 @@ pub fn run() {
         (&ivars.copy, sel!(copyText:)),
         (&ivars.reveal, sel!(revealMeeting:)),
         (&ivars.retry, sel!(retryMeeting:)),
+        (&ivars.template_picker, sel!(chooseTemplate:)),
         (&ivars.sheet.connect, sel!(connect:)),
         (&ivars.sheet.disconnect, sel!(disconnect:)),
     ] {
@@ -1739,6 +1972,9 @@ pub fn run() {
             .setDataSource(Some(ProtocolObject::from_ref(&*controller)));
         ivars
             .table
+            .setDelegate(Some(ProtocolObject::from_ref(&*controller)));
+        ivars
+            .notepad_text
             .setDelegate(Some(ProtocolObject::from_ref(&*controller)));
     }
     controller.refresh_controls();
@@ -1869,6 +2105,37 @@ fn wrapping(
     label
 }
 
+/// A scrolling, selectable text view that fills `frame` and grows with its container, read-only until made editable.
+fn text_view(content: &NSView, frame: NSRect, mtm: MainThreadMarker) -> Retained<NSTextView> {
+    let scroll = NSScrollView::initWithFrame(mtm.alloc(), frame);
+    scroll.setAutoresizingMask(
+        NSAutoresizingMaskOptions::ViewWidthSizable | NSAutoresizingMaskOptions::ViewHeightSizable,
+    );
+    scroll.setHasVerticalScroller(true);
+    scroll.setAutohidesScrollers(true);
+    scroll.setBorderType(NSBorderType::NoBorder);
+    scroll.setDrawsBackground(false);
+    let text = NSTextView::initWithFrame(
+        mtm.alloc(),
+        NSRect::new(NSPoint::ZERO, scroll.contentSize()),
+    );
+    text.setEditable(false);
+    text.setSelectable(true);
+    text.setDrawsBackground(false);
+    text.setTextContainerInset(NSSize::new(14.0, 12.0));
+    text.setMinSize(NSSize::new(0.0, 0.0));
+    text.setMaxSize(NSSize::new(f64::MAX, f64::MAX));
+    text.setVerticallyResizable(true);
+    text.setHorizontallyResizable(false);
+    text.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable);
+    if let Some(container) = unsafe { text.textContainer() } {
+        container.setWidthTracksTextView(true);
+    }
+    scroll.setDocumentView(Some(&text));
+    content.addSubview(&scroll);
+    text
+}
+
 fn button(
     content: &NSView,
     title: &str,
@@ -1904,6 +2171,8 @@ fn install_menu(app: &NSApplication, mtm: MainThreadMarker) {
         (
             "Edit",
             &[
+                ("Undo", sel!(undo:), "z"),
+                ("Redo", sel!(redo:), "Z"),
                 ("Cut", sel!(cut:), "x"),
                 ("Copy", sel!(copy:), "c"),
                 ("Paste", sel!(paste:), "v"),
@@ -1921,6 +2190,18 @@ fn install_menu(app: &NSApplication, mtm: MainThreadMarker) {
         bar.addItem(&item);
     }
     app.setMainMenu(Some(&bar));
+}
+
+/// An item in a pop-up button's menu, which sends the button's own action.
+fn picker_item(name: &str, mtm: MainThreadMarker) -> Retained<NSMenuItem> {
+    unsafe {
+        NSMenuItem::initWithTitle_action_keyEquivalent(
+            mtm.alloc(),
+            &NSString::from_str(name),
+            None,
+            &NSString::from_str(""),
+        )
+    }
 }
 
 fn menu_item(name: &str, action: Sel, key: &str, mtm: MainThreadMarker) -> Retained<NSMenuItem> {
