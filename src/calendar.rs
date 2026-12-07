@@ -14,6 +14,9 @@ use serde::{Deserialize, Serialize};
 
 const CALENDAR_FILE: &str = "calendar.json";
 const MAX_ATTENDEES: usize = 100;
+const AGENDA_LENGTH: usize = 1500;
+/// Events from both calendars starting this close together, with the same title, are the same meeting.
+const SAME_START: f64 = 60.0;
 
 #[derive(Clone, Deserialize, Serialize)]
 pub struct Details {
@@ -83,15 +86,90 @@ pub enum Selection {
 
 impl Selection {
     pub fn details(self, calendar: &Calendar, now: f64) -> Option<Details> {
-        if !calendar.has_access() {
-            return None;
-        }
         match self {
-            Self::Automatic => unique_ongoing(calendar.events(now, now + 1.0), now),
+            Self::Automatic => unique_ongoing(events(calendar, now, now + 1.0), now),
             Self::Event(event) if event.ends_at > now => Some(event.details),
             _ => None,
         }
     }
+}
+
+/// Whether the server reads a Google Calendar for this account, so there are events even without the Mac's calendars.
+pub fn google_connected() -> bool {
+    crate::server::GoogleEvents::load().is_some_and(|cached| cached.connected)
+}
+
+/// The events from the Mac's calendars and from the Google Calendar the server reads, each meeting once, in start
+/// order.
+pub fn events(calendar: &Calendar, from: f64, until: f64) -> Vec<Event> {
+    let google = crate::server::GoogleEvents::load()
+        .filter(|cached| cached.connected)
+        .map(|cached| cached.events)
+        .unwrap_or_default();
+    merge(calendar.events(from, until), google, from, until)
+}
+
+fn merge(
+    mut events: Vec<Event>,
+    google: Vec<crate::server::GoogleEvent>,
+    from: f64,
+    until: f64,
+) -> Vec<Event> {
+    for event in google.into_iter().filter_map(google_event) {
+        if event.ends_at <= from || event.starts_at >= until {
+            continue;
+        }
+        match events.iter_mut().find(|known| same_meeting(known, &event)) {
+            // The Mac may have the same Google account, sometimes with fewer details.
+            Some(known) => {
+                if named(&event) > named(known) {
+                    known.details.attendees = event.details.attendees;
+                }
+                if known.agenda.is_none() {
+                    known.agenda = event.agenda;
+                }
+            }
+            None => events.push(event),
+        }
+    }
+    events.sort_by(|a, b| a.starts_at.total_cmp(&b.starts_at));
+    events
+}
+
+fn google_event(event: crate::server::GoogleEvent) -> Option<Event> {
+    if event.ends_at <= event.starts_at {
+        return None;
+    }
+    let attendees = event
+        .attendees
+        .into_iter()
+        .take(MAX_ATTENDEES)
+        .map(|person| Attendee {
+            name: person.name.as_deref().and_then(display_text),
+            current_user: person.current_user,
+        })
+        .collect();
+    Some(Event {
+        starts_at: event.starts_at,
+        ends_at: event.ends_at,
+        details: Details {
+            title: display_text(&event.title)?,
+            attendees,
+        },
+        agenda: event
+            .agenda
+            .map(|agenda| agenda.trim().chars().take(AGENDA_LENGTH).collect())
+            .filter(|agenda: &String| !agenda.is_empty()),
+    })
+}
+
+fn same_meeting(one: &Event, other: &Event) -> bool {
+    (one.starts_at - other.starts_at).abs() < SAME_START
+        && one.details.title.to_lowercase() == other.details.title.to_lowercase()
+}
+
+fn named(event: &Event) -> usize {
+    event.details.names().count()
 }
 
 fn unique_ongoing(events: Vec<Event>, now: f64) -> Option<Details> {
@@ -118,6 +196,12 @@ impl Calendar {
     pub fn has_access(&self) -> bool {
         (unsafe { EKEventStore::authorizationStatusForEntityType(EKEntityType::Event) })
             == EKAuthorizationStatus::FullAccess
+    }
+
+    /// Whether macOS would still ask the person for Calendar access, rather than having an answer already.
+    pub fn can_ask(&self) -> bool {
+        (unsafe { EKEventStore::authorizationStatusForEntityType(EKEntityType::Event) })
+            == EKAuthorizationStatus::NotDetermined
     }
 
     pub fn request_access(&self) -> Receiver<bool> {
@@ -199,9 +283,14 @@ fn event_details(event: &EKEvent) -> Option<Event> {
             starts_at: event.startDate().timeIntervalSince1970(),
             ends_at: event.endDate().timeIntervalSince1970(),
             details: Details { title, attendees },
-            agenda: event
-                .notes()
-                .map(|notes| notes.to_string().trim().chars().take(1500).collect()),
+            agenda: event.notes().map(|notes| {
+                notes
+                    .to_string()
+                    .trim()
+                    .chars()
+                    .take(AGENDA_LENGTH)
+                    .collect()
+            }),
         })
     }
 }
@@ -253,6 +342,55 @@ mod tests {
                 .title,
             "Design review"
         );
+    }
+
+    fn google(title: &str, starts_at: f64, names: &[&str]) -> crate::server::GoogleEvent {
+        crate::server::GoogleEvent {
+            title: title.into(),
+            starts_at,
+            ends_at: starts_at + 1800.0,
+            agenda: Some("  Pricing  ".into()),
+            attendees: names
+                .iter()
+                .enumerate()
+                .map(|(index, name)| Attendee {
+                    name: Some((*name).into()),
+                    current_user: index == 0,
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn merges_google_events_with_the_macs_without_repeating_a_meeting() {
+        let mac = vec![event(1805.0, &[None])];
+        let mut backwards = google("Backwards", 100.0, &[]);
+        backwards.ends_at = 99.0;
+        let merged = merge(
+            mac,
+            vec![
+                google("design REVIEW", 35.0, &["Priya", "Alex"]),
+                google("Standup", 3600.0, &["Priya", "Kim"]),
+                google("Earlier", -4000.0, &["Priya"]),
+                google("Later", 90_000.0, &["Priya"]),
+                backwards,
+                google("   ", 200.0, &[]),
+            ],
+            0.0,
+            86_400.0,
+        );
+        let titles: Vec<_> = merged
+            .iter()
+            .map(|event| event.details.title.as_str())
+            .collect();
+        assert_eq!(titles, ["Design review", "Standup"]);
+        let review = &merged[0];
+        assert_eq!(
+            review.details.names().collect::<Vec<_>>(),
+            ["Priya", "Alex"]
+        );
+        assert_eq!(review.agenda.as_deref(), Some("Pricing"));
+        assert!(merged[1].details.attendees[0].current_user);
     }
 
     #[test]

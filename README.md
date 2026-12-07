@@ -76,10 +76,16 @@ records, such as notifications or music, are recorded too.
 
 ## Match recordings to Calendar
 
-Click **Calendar…** and grant access to use calendars already connected to your Mac. When you start recording,
-Goldcrest matches a single in-progress event with guests. You can also use **Calendar…** to select an event from
-the next 24 hours or skip calendar matching for the next recording. Recording always starts when you press
-the record button.
+Goldcrest reads meetings from two places:
+
+- **The Mac's calendars.** Click **Calendar…** and grant access to use the calendars in the Calendar app.
+- **Google Calendar, through your server.** If your server has Google Calendar turned on, connect it on the server's
+  **Calendar** page. The app then reads your Google events from the server every few minutes, so Google Workspace
+  meetings match even when the Calendar app doesn't have that account. You can skip the Mac's Calendar access.
+
+A meeting in both shows once. When you start recording, Goldcrest matches a single in-progress event with guests.
+You can also use **Calendar…** to select an event from the next 24 hours or skip calendar matching for the next
+recording. Recording always starts when you press the record button.
 
 Goldcrest saves the matched title and available attendee display names with the recording and includes them
 when uploading to your server. Calendar can label the microphone with your name, marked “(you)”. If exactly one other person
@@ -87,7 +93,9 @@ was invited, Goldcrest can label the shared call audio with that name and mark i
 
 Choose a Calendar event and click **Show Brief** to see the agenda, attendees and links to related meetings.
 When connected, Goldcrest sends the event title and guest display names to your server to look up your own
-recent meetings and their open action items. The Calendar agenda is read and displayed on your Mac.
+recent meetings and their open action items. The agenda is shown from the event itself. The Google events the app
+last read are kept in `google_events.json` beside the recordings, readable only by you, and deleted when you
+disconnect.
 
 ## Connect to your server
 
