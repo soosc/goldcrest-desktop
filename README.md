@@ -16,6 +16,10 @@ open 'dist/Goldcrest.app'
 
 The first build downloads the approximately 60 MB model and checks its SHA-256 before packaging it. The script ad-hoc signs the app for local use.
 
+Run `./script/build-app --package` to also write a versioned DMG, ZIP and `SHA256SUMS` to `dist/`. The app version
+comes from `Cargo.toml`. Set `GOLDCREST_BUILD_NUMBER` to supply a build number (local builds default to `0`) and
+`GOLDCREST_CHANNEL=nightly` to label a nightly build in **Goldcrest → About Goldcrest**.
+
 An ad-hoc signature changes with every build, so macOS treats each build as a new app and asks for Screen Recording
 and Microphone access again. To keep those grants, sign with a certificate instead:
 
