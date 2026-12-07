@@ -1,8 +1,7 @@
 # Checks formatting, runs Clippy and runs the tests with coverage, for every pull request and every push to master.
 # The app links AppKit and ScreenCaptureKit, so it only builds on macOS: runner-2 is Linux, so this runs on a
-# GitHub-hosted macOS runner. Those use Actions minutes at 10x the Linux rate on a private repo, so a pull request's
-# newer push cancels its older run, and rust-cache keeps the dependency builds (whisper.cpp is the slow one) between
-# runs.
+# standard GitHub-hosted macOS runner, which is free for public repositories. A newer pull request push cancels its
+# older run, and rust-cache keeps the dependency builds (whisper.cpp is the slow one) between runs.
 name: CI
 
 on:
