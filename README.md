@@ -1,6 +1,9 @@
 # Goldcrest
 
-Goldcrest is a native macOS app written in Rust. It records the Zoom desktop app and your microphone as separate tracks, then transcribes them on your Mac with the bundled multilingual Whisper model.
+Goldcrest is a native macOS app written in Rust. It records meetings in any app, with no bot joining the call: the
+Mac's audio and your microphone, as separate tracks. You type notes while it records, and your self-hosted
+[goldcrest](https://github.com/soosc/goldcrest) server writes them up. The app can also transcribe on your Mac with
+the bundled multilingual Whisper model, with or without a server.
 
 ## Build
 
@@ -47,21 +50,29 @@ soon as there's an advisory.
 
 ## Record a meeting
 
-1. Join a meeting in the Zoom desktop app and let participants know you plan to transcribe it.
-2. Click **Start Recording**. If the macOS sharing picker opens, select **Zoom Workplace**. Grant Microphone access when prompted. On macOS 15.0–15.1, grant **Screen & System Audio Recording** access in System Settings and reopen the app if ScreenCaptureKit asks for it.
+1. Join a meeting in any app, such as Zoom, Teams, Google Meet in a browser, Webex or FaceTime, and let the
+   participants know you plan to record it.
+2. Click **Start Recording**. The first time, grant **Microphone** and **Screen & System Audio Recording** access when
+   macOS asks, and reopen the app if it says so.
 3. Type notes while it records, in any shorthand. If your server has templates, pick the one that fits the meeting,
-   such as a standup or a customer call, from the menu beside the notes. Each line remembers when you started it, so your server knows which
-   part of the conversation it's about.
-4. Click **Stop Recording**. The transcript appears when local processing finishes. Use **Copy** or **Show in Finder** to retrieve it.
+   such as a standup or a customer call, from the menu beside the notes. Each line remembers when you started it, so
+   your server knows which part of the conversation it's about.
+4. Click **Stop Recording**. With a server connected, the meeting uploads and its notes appear in the **Notes** tab
+   when the server has written them. Without one, the transcript appears when your Mac has transcribed it. Use
+   **Copy** or **Show in Finder** to take either elsewhere.
 
 Audio tracks, transcripts and your typed notes (`typed_notes.json`) are stored under
-`~/Library/Application Support/Goldcrest/Recordings`. The app labels your microphone **You** and remote speakers collectively as **Zoom audio**. Headphones can reduce speech from the call bleeding back into the microphone.
+`~/Library/Application Support/Goldcrest/Recordings`. The app labels your microphone **You** and everyone else on the call, together, as **Others**. Headphones stop the call's
+sound from bleeding back into the microphone.
 
-Keep **Live transcript** selected to read speech as it is transcribed on your Mac while recording, in a pane under
-the notepad. The preview updates in roughly eight-second chunks and shows up to 500 recent segments. Goldcrest processes the full recording
+Keep **Live transcript** selected to read speech as your Mac transcribes it, in a pane under the notepad. The preview
+updates in roughly eight-second chunks and shows up to 500 recent segments. Goldcrest processes the full recording
 after you stop, according to your server's transcription settings.
 
-The capture module selects Zoom by its macOS bundle identifier. The transcription module reads standard WAV files, so adding another capture source does not require changing Whisper integration.
+Goldcrest records everything the Mac plays apart from its own sounds, so any meeting app works, including one in a
+browser. It names a recording after the meeting app it finds running (Zoom, Webex, FaceTime, Teams, or a Google Meet
+or Teams browser window) until a Calendar event or your server gives it a title. Other sounds your Mac plays while it
+records, such as notifications or music, are recorded too.
 
 ## Match recordings to Calendar
 
