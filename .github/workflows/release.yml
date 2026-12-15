@@ -1,0 +1,196 @@
+# Builds the app and publishes it on GitHub. A push to master replaces the "nightly" pre-release, and a v* tag makes a
+# stable release (script/release pushes those). A pull request that touches the packaging builds it without publishing.
+# Only the publish job can write to the repository, and it runs no code from the crates the app is built from.
+name: Release
+
+on:
+  push:
+    branches: [master]
+    tags: ["v*"]
+  pull_request:
+    paths:
+      - .github/workflows/release.yml
+      - macos/**
+      - script/build-app
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# Only a pull request's older run is cancelled. Cancelling a nightly while it publishes could leave the release deleted,
+# so a newer one waits for it instead. GitHub keeps only the newest waiting run, so nightlies don't pile up.
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  verify:
+    name: Check the version and CI
+    if: github.event_name == 'pull_request' || github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      channel: ${{ steps.version.outputs.channel }}
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check the version
+        id: version
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
+          channel=nightly
+          if [[ "$GITHUB_REF" == refs/tags/* ]]; then
+            channel=stable
+            if [[ "$GITHUB_REF_NAME" != "v$version" ]]; then
+              echo "::error::The tag is $GITHUB_REF_NAME, but Cargo.toml says $version."
+              exit 1
+            fi
+          fi
+          printf 'channel=%s\nversion=%s\n' "$channel" "$version" >> "$GITHUB_OUTPUT"
+
+      # Looking for CI's run on master also stops a tag on a commit that was never merged.
+      - name: Wait for CI to pass on this commit
+        if: github.event_name != 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          runs="repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?branch=master&event=push&head_sha=$GITHUB_SHA"
+          for attempt in {1..80}; do
+            result=$(gh api "$runs" --jq '.workflow_runs[0] | "\(.status) \(.conclusion)"' || echo 'unknown')
+            case "$result" in
+              'completed success') echo 'CI passed.'; exit 0 ;;
+              completed*) echo "::error::CI didn't pass on $GITHUB_SHA: ${result#completed }."; exit 1 ;;
+              'null null')
+                if (( attempt > 10 )); then
+                  echo "::error::CI never ran for $GITHUB_SHA on master."
+                  exit 1
+                fi ;;
+            esac
+            sleep 30
+          done
+          echo "::error::Gave up waiting for CI on $GITHUB_SHA."
+          exit 1
+
+  build:
+    name: Build and package
+    needs: verify
+    runs-on: macos-26
+    timeout-minutes: 30
+    env:
+      CARGO_TERM_COLOR: always
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustc --version
+
+      - name: Cache the build
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      # script/build-app names the model and its checksum, and checks a cached copy too.
+      - name: Cache the Whisper model
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .models
+          key: whisper-model-${{ hashFiles('script/build-app') }}
+          restore-keys: whisper-model-
+
+      - name: Build and package
+        env:
+          GOLDCREST_BUILD_NUMBER: ${{ github.run_number }}
+          GOLDCREST_CHANNEL: ${{ needs.verify.outputs.channel }}
+        run: ./script/build-app --package
+
+      # Goldcrest.dmg is the same file under a name that doesn't change, for links to the latest download.
+      - name: Check the packages
+        env:
+          VERSION: ${{ needs.verify.outputs.version }}
+        run: |
+          cd dist
+          cp "Goldcrest-$VERSION.dmg" Goldcrest.dmg
+          shasum -a 256 Goldcrest.dmg >> SHA256SUMS
+          shasum -a 256 --check SHA256SUMS
+          hdiutil verify -quiet Goldcrest.dmg
+          {
+            echo "### Goldcrest $VERSION, build $GITHUB_RUN_NUMBER"
+            echo
+            echo 'Signed ad-hoc and not notarized, so macOS blocks it until someone allows it in System Settings.'
+            echo
+            echo '```'
+            cat SHA256SUMS
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload the packages
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: packages
+          path: |
+            dist/*.dmg
+            dist/*.zip
+            dist/SHA256SUMS
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+
+  publish:
+    name: Publish
+    if: github.event_name != 'pull_request'
+    needs: [verify, build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    env:
+      GH_REPO: ${{ github.repository }}
+      GH_TOKEN: ${{ github.token }}
+      VERSION: ${{ needs.verify.outputs.version }}
+      INSTALL_NOTE: >-
+        Needs macOS 15 or later on Apple silicon. This build isn't notarized yet, so macOS blocks it the first time you
+        open it. To allow it, go to System Settings → Privacy & Security and click **Open Anyway**.
+    steps:
+      - name: Download the packages
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: packages
+          path: packages
+
+      - name: Replace the nightly release
+        if: needs.verify.outputs.channel == 'nightly'
+        run: |
+          if gh release view nightly > /dev/null 2>&1; then
+            gh release delete nightly --yes
+          fi
+          # A tag left behind would keep the new release on the old commit.
+          gh api --method DELETE "repos/$GH_REPO/git/refs/tags/nightly" --silent 2> /dev/null || true
+          gh release create nightly packages/* --prerelease --target "$GITHUB_SHA" \
+            --title "Nightly $VERSION (build $GITHUB_RUN_NUMBER)" \
+            --notes "Built from $GITHUB_SHA, the latest commit on master. $INSTALL_NOTE"
+
+      # GitHub would otherwise compare with the nightly tag, so the notes name the last stable release to start from.
+      - name: Publish the stable release
+        if: needs.verify.outputs.channel == 'stable'
+        run: |
+          previous=$(gh release list --exclude-drafts --exclude-pre-releases --limit 1 --json tagName --jq '.[].tagName')
+          if [[ -n "$previous" ]]; then
+            notes=(--generate-notes --notes-start-tag "$previous" --notes "$INSTALL_NOTE")
+          else
+            notes=(--notes "The first release of Goldcrest for Mac. $INSTALL_NOTE")
+          fi
+          gh release create "$GITHUB_REF_NAME" packages/* --verify-tag --latest \
+            --title "Goldcrest $VERSION" "${notes[@]}"
