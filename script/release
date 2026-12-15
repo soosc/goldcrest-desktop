@@ -1,0 +1,64 @@
+#!/bin/bash
+# Cuts a stable release in two runs of the same command, because master only takes pull requests:
+#   1. script/release 0.2.0 opens a pull request that sets the version.
+#   2. After it's merged, script/release 0.2.0 tags that commit, and the Release workflow builds and publishes it.
+# It works from origin/master in a temporary worktree, so your checkout and branch stay as they are.
+set -euo pipefail
+
+version="${1-}"
+if [[ "$#" != 1 || ! "$version" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+  printf 'Usage: %s VERSION, with three numbers, like 0.2.0\n' "$0" >&2
+  exit 2
+fi
+tag="v$version"
+branch="release-$version"
+
+cd "$(dirname "$0")/.."
+git fetch --quiet origin master
+if [[ -n "$(git ls-remote origin "refs/tags/$tag")" ]]; then
+  echo "$tag is already tagged." >&2
+  exit 1
+fi
+
+current=$(git show origin/master:Cargo.toml | sed -n 's/^version = "\(.*\)"$/\1/p' | head -n 1)
+
+if [[ "$current" == "$version" ]]; then
+  # Tag the commit that set the version, not whatever has been merged since.
+  commit=$(git log -1 --format=%H -G"^version = \"${version//./\\.}\"\$" origin/master -- Cargo.toml)
+  if ! git cat-file -e "$commit:.github/workflows/release.yml" 2> /dev/null; then
+    echo "$version was set before the Release workflow existed. Release a newer version." >&2
+    exit 1
+  fi
+  git log -1 --format='Tagging %h %s' "$commit"
+  git push origin "$commit:refs/tags/$tag"
+  echo "The Release workflow publishes $tag once CI has passed. Follow it with: gh run list --workflow release.yml"
+  exit 0
+fi
+
+if [[ "$(printf '%s\n' "$current" "$version" | sort -V | tail -n 1)" != "$version" ]]; then
+  echo "master is already at $current, which is newer than $version." >&2
+  exit 1
+fi
+if [[ -n "$(git ls-remote origin "refs/heads/$branch")" ]]; then
+  echo "$branch is already pushed. Merge its pull request, then run this again." >&2
+  exit 1
+fi
+
+work=$(mktemp -d)
+trap 'git worktree remove --force "$work/tree" 2> /dev/null || true; rm -rf "$work"' EXIT
+git worktree add --quiet --detach "$work/tree" origin/master
+(
+  cd "$work/tree"
+  VERSION="$version" perl -0pi -e 's/^version = "[^"]*"/version = "$ENV{VERSION}"/m' Cargo.toml
+  VERSION="$version" perl -0pi -e 's/^(name = "goldcrest"\nversion = ")[^"]*/$1$ENV{VERSION}/m' Cargo.lock
+  if [[ "$(git diff --numstat | cut -f 1,2 | sort -u)" != $'1\t1' || "$(git diff --name-only | wc -l)" -ne 2 ]]; then
+    echo "Expected to change one line each in Cargo.toml and Cargo.lock, but got:" >&2
+    git diff >&2
+    exit 1
+  fi
+  git commit --quiet --all --message "Release $version"
+  git push --quiet origin "HEAD:refs/heads/$branch"
+  gh pr create --base master --head "$branch" --title "Release $version" \
+    --body "Sets the version to $version. After this is merged, run \`script/release $version\` again to tag it and publish the release."
+)
+echo "After it's merged, run script/release $version again to publish the release."

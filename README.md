@@ -5,6 +5,14 @@ Mac's audio and your microphone, as separate tracks. You type notes while it rec
 [goldcrest](https://github.com/soosc/goldcrest) server writes them up. The app can also transcribe on your Mac with
 the bundled multilingual Whisper model, with or without a server.
 
+## Download
+
+The [releases page](https://github.com/soosc/goldcrest-desktop/releases) has the stable releases and a **nightly**
+build of the latest commit on `master`. They need macOS 15 or later on Apple silicon. The builds aren't notarized yet,
+so macOS blocks the app the first time you open it: go to System Settings → Privacy & Security and click
+**Open Anyway**. They're ad-hoc signed too, so macOS asks for Screen Recording and Microphone access again after an
+update.
+
 ## Build
 
 Use macOS 15 or later, the Xcode Command Line Tools, stable Rust, and CMake.
@@ -51,6 +59,20 @@ the coverage totals on the run's summary page and keeps the HTML report as an ar
 
 Dependabot opens weekly PRs for the crates and the workflow's actions (`.github/dependabot.yml`), and security fixes as
 soon as there's an advisory.
+
+## Releases
+
+`.github/workflows/release.yml` publishes a build once CI has passed on its commit. Each push to `master` replaces the
+`nightly` pre-release, and a `v*` tag makes a stable release. The build number is the workflow's run number. A pull
+request that changes the packaging builds it without publishing.
+
+To cut a stable release:
+
+1. Run `script/release 0.2.0`. It opens a pull request that sets the version in `Cargo.toml` and `Cargo.lock`.
+2. Merge the pull request, then run `script/release 0.2.0` again. It tags the commit that set the version, and the
+   workflow publishes the release.
+
+The script needs the [GitHub CLI](https://cli.github.com), signed in. It leaves your checkout and branch alone.
 
 ## Record a meeting
 
