@@ -1,6 +1,24 @@
 #!/bin/bash
 set -euo pipefail
 
+case "$#:${1-}" in
+  0:) package=false ;;
+  1:--package) package=true ;;
+  1:-h|1:--help) printf 'Usage: %s [--package]\n' "$0"; exit 0 ;;
+  *) printf 'Usage: %s [--package]\n' "$0" >&2; exit 2 ;;
+esac
+
+build_number="${GOLDCREST_BUILD_NUMBER:-0}"
+channel="${GOLDCREST_CHANNEL:-stable}"
+if [[ ! "$build_number" =~ ^[0-9]+$ ]]; then
+  echo 'GOLDCREST_BUILD_NUMBER must be a non-negative integer.' >&2
+  exit 2
+fi
+if [[ "$channel" != stable && "$channel" != nightly ]]; then
+  echo 'GOLDCREST_CHANNEL must be stable or nightly.' >&2
+  exit 2
+fi
+
 cd "$(dirname "$0")/.."
 for command in cargo cmake; do
   if ! command -v "$command" > /dev/null; then
@@ -35,26 +53,54 @@ export WHISPER_DONT_GENERATE_BINDINGS=1
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$PWD/target}"
 cargo build --locked --release
 
+package_id=$(cargo pkgid --locked)
+version="${package_id##*#}"
+version="${version##*@}"
+if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+  echo "The Cargo.toml version must contain three numbers for macOS: $version" >&2
+  exit 1
+fi
+
 name="Goldcrest.app"
-contents="$stage/$name/Contents"
+image="$stage/image"
+app="$image/$name"
+contents="$app/Contents"
 mkdir -p "$contents/MacOS" "$contents/Resources"
-cp macos/Info.plist "$contents/Info.plist"
+plist="$contents/Info.plist"
+cp macos/Info.plist "$plist"
+plutil -replace CFBundleShortVersionString -string "$version" "$plist"
+plutil -replace CFBundleVersion -string "$build_number" "$plist"
+plutil -replace GoldcrestChannel -string "$channel" "$plist"
 cp "$CARGO_TARGET_DIR/release/goldcrest" "$contents/MacOS/goldcrest"
 cp "$model" "$contents/Resources/$model_name"
 cp LICENSE "$contents/Resources/LICENSE"
 cp macos/ThirdPartyNotices.txt "$contents/Resources/ThirdPartyNotices.txt"
-plutil -lint "$contents/Info.plist"
+plutil -lint "$plist"
 # Ad-hoc signatures change with every build, so macOS asks for Screen Recording and Microphone access again each
 # time. Signing with a certificate keeps the app's identity stable; see the README.
-codesign --force --sign "${GOLDCREST_SIGN_IDENTITY:--}" "$stage/$name"
-codesign --verify --strict "$stage/$name"
+codesign --force --sign "${GOLDCREST_SIGN_IDENTITY:--}" "$app"
+codesign --verify --strict "$app"
+
+if "$package"; then
+  zip="Goldcrest-$version.zip"
+  dmg="Goldcrest-$version.dmg"
+  ditto -c -k --keepParent "$app" "$stage/$zip"
+  ln -s /Applications "$image/Applications"
+  hdiutil create -quiet -format ULFO -volname Goldcrest -srcfolder "$image" "$stage/$dmg"
+  (cd "$stage" && shasum -a 256 "$dmg" "$zip" > SHA256SUMS)
+fi
+
 if [[ -e "dist/$name" ]]; then
   mv "dist/$name" "$stage/previous.app"
 fi
-if ! mv "$stage/$name" "dist/$name"; then
+if ! mv "$app" "dist/$name"; then
   if [[ -e "$stage/previous.app" ]]; then
     mv "$stage/previous.app" "dist/$name"
   fi
   exit 1
 fi
 printf '%s\n' "$PWD/dist/$name"
+if "$package"; then
+  mv "$stage/$dmg" "$stage/$zip" "$stage/SHA256SUMS" dist/
+  printf '%s\n' "$PWD/dist/$dmg" "$PWD/dist/$zip" "$PWD/dist/SHA256SUMS"
+fi

@@ -7,22 +7,23 @@ use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::{AnyObject, NSObjectProtocol, ProtocolObject, Sel};
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
-    NSAlert, NSAlertFirstButtonReturn, NSAlertThirdButtonReturn, NSApplication,
-    NSApplicationActivationPolicy, NSApplicationDelegate, NSApplicationTerminateReply,
-    NSAutoresizingMaskOptions, NSBackingStoreType, NSBezelStyle, NSBorderType, NSBox, NSBoxType,
-    NSButton, NSColor, NSControlSize, NSControlStateValueOff, NSControlStateValueOn,
-    NSControlTextEditingDelegate, NSFont, NSFontWeightMedium, NSFontWeightSemibold, NSMenu,
-    NSMenuItem, NSPasteboard, NSPasteboardTypeString, NSPopUpButton, NSScrollView,
-    NSSecureTextField, NSSegmentSwitchTracking, NSSegmentedControl, NSTableCellView, NSTableColumn,
-    NSTableColumnResizingOptions, NSTableView, NSTableViewColumnAutoresizingStyle,
+    NSAboutPanelOptionVersion, NSAlert, NSAlertFirstButtonReturn, NSAlertThirdButtonReturn,
+    NSApplication, NSApplicationActivationPolicy, NSApplicationDelegate,
+    NSApplicationTerminateReply, NSAutoresizingMaskOptions, NSBackingStoreType, NSBezelStyle,
+    NSBorderType, NSBox, NSBoxType, NSButton, NSColor, NSControlSize, NSControlStateValueOff,
+    NSControlStateValueOn, NSControlTextEditingDelegate, NSFont, NSFontWeightMedium,
+    NSFontWeightSemibold, NSMenu, NSMenuItem, NSPasteboard, NSPasteboardTypeString, NSPopUpButton,
+    NSScrollView, NSSecureTextField, NSSegmentSwitchTracking, NSSegmentedControl, NSTableCellView,
+    NSTableColumn, NSTableColumnResizingOptions, NSTableView, NSTableViewColumnAutoresizingStyle,
     NSTableViewDataSource, NSTableViewDelegate, NSTableViewRowSizeStyle, NSTableViewStyle,
     NSTextAlignment, NSTextDelegate, NSTextField, NSTextView, NSTextViewDelegate, NSView,
     NSVisualEffectBlendingMode, NSVisualEffectMaterial, NSVisualEffectState, NSVisualEffectView,
     NSWindow, NSWindowDelegate, NSWindowStyleMask, NSWorkspace,
 };
 use objc2_foundation::{
-    NSArray, NSDate, NSDateFormatter, NSDateFormatterStyle, NSIndexSet, NSInteger, NSNotification,
-    NSObject, NSPoint, NSRange, NSRect, NSSize, NSString, NSTimer, NSURL, NSUserDefaults,
+    NSArray, NSBundle, NSDate, NSDateFormatter, NSDateFormatterStyle, NSDictionary, NSIndexSet,
+    NSInteger, NSNotification, NSObject, NSPoint, NSRange, NSRect, NSSize, NSString, NSTimer,
+    NSURL, NSUserDefaults,
 };
 
 use crate::managed::{self, ManagedServer};
@@ -261,6 +262,30 @@ define_class!(
     }
 
     impl Controller {
+        #[unsafe(method(showAbout:))]
+        fn show_about(&self, sender: Option<&AnyObject>) {
+            let app = NSApplication::sharedApplication(self.mtm());
+            let bundle = NSBundle::mainBundle();
+            let info_string = |key| {
+                bundle.objectForInfoDictionaryKey(&NSString::from_str(key))
+                    .and_then(|value| value.downcast::<NSString>().ok())
+            };
+            let nightly = info_string("GoldcrestChannel")
+                .is_some_and(|channel| channel.isEqualToString(&NSString::from_str("nightly")));
+            if nightly && let Some(build) = info_string("CFBundleVersion") {
+                let version = NSString::from_str(&format!("nightly {build}"));
+                // SAFETY: AppKit expects a string for the build version option.
+                unsafe {
+                    let options = NSDictionary::<NSString, AnyObject>::from_slices(
+                        &[NSAboutPanelOptionVersion], &[&version],
+                    );
+                    app.orderFrontStandardAboutPanelWithOptions(&options);
+                }
+            } else {
+                app.orderFrontStandardAboutPanel(sender);
+            }
+        }
+
         #[unsafe(method(toggleRecording:))]
         fn toggle(&self, _sender: Option<&AnyObject>) {
             let stage = self.ivars().live.borrow().as_ref().map(|live| live.stage);
@@ -2160,6 +2185,7 @@ fn install_menu(app: &NSApplication, mtm: MainThreadMarker) {
         (
             "Goldcrest",
             &[
+                ("About Goldcrest", sel!(showAbout:), ""),
                 ("Connect to Server…", sel!(showConnect:), ","),
                 ("Quit Goldcrest", sel!(terminate:), "q"),
             ][..],
